@@ -1,7 +1,14 @@
 import ts from "typescript-eslint";
+
 export default [
   {
-    files: ["*.ts", "*.tsx", "functions/src/*.ts"],
+    files: [
+      "*.ts",
+      "*.tsx",
+      "tests/**/*.ts",
+      "tests/**/*.tsx",
+      "functions/**/*.ts",
+    ],
     languageOptions: { parser: ts.parser },
     plugins: { "@typescript-eslint": ts.plugin },
     rules: {

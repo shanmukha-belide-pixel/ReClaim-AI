@@ -1,278 +1,376 @@
-import { useState, useRef, useEffect } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { User } from "firebase/auth";
-import { addLocalItem, api, auth } from "./client";
 import { MapPin, Sparkles } from "lucide-react";
-const key = import.meta.env.VITE_MAPS_API_KEY;
-let maps: Promise<void>;
+import { api, auth } from "./client";
+import { addLocalItem } from "./guestStore";
+
+const mapsApiKey = import.meta.env.VITE_MAPS_API_KEY;
+let mapsLoader: Promise<void> | undefined;
+
+const CATEGORY_PRESETS = [
+  "Bags",
+  "Electronics",
+  "Keys",
+  "Wallet",
+  "Documents",
+  "Accessories",
+  "Clothing",
+  "Other",
+];
+
 function loadMaps() {
-  return (maps ??= new Promise<void>((resolve, reject) => {
-    const s = document.createElement("script");
-    s.src =
-      "https://maps.googleapis.com/maps/api/js?key=" + encodeURIComponent(key);
-    s.onload = () => resolve();
-    s.onerror = () => reject(Error("Unable to load Maps"));
-    document.head.append(s);
+  return (mapsLoader ??= new Promise<void>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src =
+      "https://maps.googleapis.com/maps/api/js?key=" +
+      encodeURIComponent(mapsApiKey);
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Unable to load Maps"));
+    document.head.append(script);
   }));
 }
-export default function Report({
-  type,
-  user,
-  go,
-}: {
-  type: string;
+
+type DraftFields = Record<string, string>;
+
+type ReportProps = {
+  type: "lost" | "found";
   user: User | null;
-  go: (p: string) => void;
-}) {
-  const id = "draft-" + type;
-  const [d, D] = useState<Record<string, string>>(() =>
-    JSON.parse(sessionStorage.getItem(id) || "{}"),
+  go: (page: string) => void;
+};
+
+/** Form for submitting a lost or found item report with optional photo analysis and map location. */
+export default function Report({ type, user, go }: ReportProps) {
+  const storageKey = "draft-" + type;
+  const [draft, setDraft] = useState<DraftFields>(() => {
+    try {
+      return JSON.parse(
+        sessionStorage.getItem(storageKey) || "{}",
+      ) as DraftFields;
+    } catch {
+      return {};
+    }
+  });
+  const [statusMessage, setStatusMessage] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(
+    null,
   );
-  const [msg, M] = useState(""),
-    [busy, B] = useState(false);
-  const map = useRef<HTMLDivElement>(null),
-    [point, S] = useState<{ lat: number; lng: number } | null>(null);
-  const put = (v: Record<string, string>) => D((old) => ({ ...old, ...v }));
+
+  const updateDraft = (patch: DraftFields) =>
+    setDraft((previous) => ({ ...previous, ...patch }));
+
   useEffect(() => {
-    if (!key) return;
-    let live = true;
+    if (!mapsApiKey) return;
+    let active = true;
     loadMaps()
       .then(() => {
-        if (!live || !map.current) return;
-        const m = new google.maps.Map(map.current, {
+        if (!active || !mapContainerRef.current) return;
+        const map = new google.maps.Map(mapContainerRef.current, {
           center: { lat: 20, lng: 78 },
           zoom: 4,
         });
-        const pin = new google.maps.Marker({ map: m });
-        m.addListener("click", async (e: google.maps.MapMouseEvent) => {
-          if (!e.latLng) return;
-          pin.setPosition(e.latLng);
-          const p = e.latLng.toJSON();
-          S(p);
+        const marker = new google.maps.Marker({ map });
+        map.addListener("click", async (event: google.maps.MapMouseEvent) => {
+          if (!event.latLng) return;
+          marker.setPosition(event.latLng);
+          const point = event.latLng.toJSON();
+          setCoords(point);
           try {
-            const r = await new google.maps.Geocoder().geocode({ location: p });
-            put({ location: r.results[0].formatted_address });
+            const geocoded = await new google.maps.Geocoder().geocode({
+              location: point,
+            });
+            updateDraft({
+              location: geocoded.results[0].formatted_address,
+            });
           } catch {
-            put({ location: p.lat + ", " + p.lng });
+            updateDraft({ location: `${point.lat}, ${point.lng}` });
           }
         });
       })
-      .catch(() => M("Map unavailable. Enter the location manually."));
+      .catch(() =>
+        setStatusMessage("Map unavailable. Enter the location manually."),
+      );
     return () => {
-      live = false;
+      active = false;
     };
   }, []);
-  function save() {
+
+  function saveDraft() {
     try {
-      sessionStorage.setItem(id, JSON.stringify(d));
-      M("Draft saved in this tab until you close it.");
+      sessionStorage.setItem(storageKey, JSON.stringify(draft));
+      setStatusMessage("Draft saved in this tab until you close it.");
     } catch {
-      M("Draft too large for this browser. Try a smaller photo.");
+      setStatusMessage(
+        "Draft too large for this browser. Try a smaller photo.",
+      );
     }
   }
-  async function run(analyze = false) {
-    B(true);
-    M("");
+
+  async function handleSubmit(analyzeOnly = false) {
+    setSubmitting(true);
+    setStatusMessage("");
     try {
       if (!auth || !user) {
-        if (analyze) {
-          M(
-            "Photo attached locally. Fill in the item details below and submit your report.",
+        if (analyzeOnly) {
+          setStatusMessage(
+            "Photo attached locally. Complete the item details below and submit your report.",
           );
           return;
         }
         addLocalItem({
           type,
-          name: d.name || "",
-          category: d.category || "",
-          brand: d.brand || "",
-          model: d.model || "",
-          color: d.color || "",
-          date: d.date ? new Date(d.date).toISOString() : new Date().toISOString(),
-          description: d.description || "",
-          location: d.location || "",
+          name: draft.name || "",
+          category: draft.category || "",
+          brand: draft.brand || "",
+          model: draft.model || "",
+          color: draft.color || "",
+          date: draft.date || "",
+          description: draft.description || "",
+          location: draft.location || "",
+          evidence: draft.evidence || "",
         });
-        sessionStorage.removeItem(id);
+        sessionStorage.removeItem(storageKey);
         go("dashboard");
         return;
       }
-      if (analyze) {
-        const r = await api({ action: "analyze", image: d.image });
-        put(
+
+      if (analyzeOnly) {
+        const result = await api<Record<string, string>>({
+          action: "analyze",
+          image: draft.image,
+        });
+        updateDraft(
           Object.fromEntries(
-            ["brand", "model", "category", "description", "color"].map((k) => [
-              k,
-              r[k] || d[k] || "",
-            ]),
+            ["brand", "model", "category", "description", "color"].map(
+              (key) => [key, result[key] || draft[key] || ""],
+            ),
           ),
         );
-        M("Review the suggested details before submitting.");
+        setStatusMessage("Review the suggested details before submitting.");
         return;
       }
-      let coords = point;
-      if (key && !coords) {
+
+      let resolvedCoords = coords;
+      if (mapsApiKey && !resolvedCoords) {
         await loadMaps();
-        const r = await new google.maps.Geocoder().geocode({
-          address: d.location,
+        const geocoded = await new google.maps.Geocoder().geocode({
+          address: draft.location,
         });
-        coords = r.results[0].geometry.location.toJSON();
+        resolvedCoords = geocoded.results[0].geometry.location.toJSON();
       }
       await api({
         brand: "",
         model: "",
         color: "",
-        ...d,
-        ...coords,
-        date: new Date(d.date).toISOString(),
+        ...draft,
+        ...resolvedCoords,
+        date: new Date(draft.date).toISOString(),
         action: "report",
         type,
       });
-      sessionStorage.removeItem(id);
+      sessionStorage.removeItem(storageKey);
       go("dashboard");
-    } catch (e) {
-      save();
-      M((e as Error).message);
+    } catch (error) {
+      saveDraft();
+      setStatusMessage(
+        error instanceof Error ? error.message : "Unable to submit report.",
+      );
     } finally {
-      B(false);
+      setSubmitting(false);
     }
   }
-  const field = (k: string, label: string, required = false, area = false) => {
-    const props = {
-      value: d[k] || "",
-      required,
-      maxLength: area ? 1200 : 100,
-      onChange: (e: any) => {
-        if (k === "location") S(null);
-        put({ [k]: e.target.value });
-      },
+
+  function renderField(
+    key: string,
+    label: string,
+    options: { required?: boolean; multiline?: boolean; list?: string } = {},
+  ) {
+    const { required = false, multiline = false, list } = options;
+    const handleChange = (
+      event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
+    ) => {
+      if (key === "location") setCoords(null);
+      updateDraft({ [key]: event.target.value });
     };
+    const sharedProps = {
+      id: `report-${type}-${key}`,
+      value: draft[key] || "",
+      required,
+      maxLength: multiline ? 1200 : 120,
+      onChange: handleChange,
+    };
+
     return (
-      <label className={area || k === "location" ? "wide" : ""}>
-        {label}
-        {required ? " *" : ""}
-        {area ? (
-          <textarea {...props} />
+      <label
+        htmlFor={sharedProps.id}
+        className={multiline || key === "location" ? "wide" : ""}
+      >
+        <span>
+          {label}
+          {required ? " *" : ""}
+        </span>
+        {multiline ? (
+          <textarea {...sharedProps} />
         ) : (
-          <input {...props} type={k === "date" ? "datetime-local" : "text"} />
+          <input
+            {...sharedProps}
+            list={list}
+            type={key === "date" ? "datetime-local" : "text"}
+          />
         )}
       </label>
     );
-  };
+  }
+
   return (
-    <section className="wrap page report">
-      <h1>Report a {type} item</h1>
+    <section
+      className="wrap page report"
+      aria-labelledby={`report-heading-${type}`}
+    >
+      <h1 id={`report-heading-${type}`}>Report a {type} item</h1>
       <p>
         Describe the item without revealing private identifiers. Fields marked *
         are required.
       </p>
       <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          run();
+        onSubmit={(event) => {
+          event.preventDefault();
+          void handleSubmit(false);
         }}
       >
-        <label className="wide">
-          Item photo · JPG, PNG or WebP up to 2 MB
+        <label className="wide" htmlFor={`report-${type}-photo`}>
+          <span>Item photo · JPG, PNG or WebP up to 2 MB</span>
           <input
+            id={`report-${type}-photo`}
+            ref={fileInputRef}
             type="file"
             accept="image/jpeg,image/webp,image/png"
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              put({ image: "" });
-              if (!f) return;
+            onChange={async (event) => {
+              const selectedFile = event.target.files?.[0];
+              updateDraft({ image: "" });
+              if (!selectedFile) return;
               try {
                 if (
-                  f.size > 2000000 ||
-                  !["image/jpeg", "image/png", "image/webp"].includes(f.type)
-                )
-                  throw Error();
-                (await createImageBitmap(f)).close();
-                const r = new FileReader();
-                r.onload = () => put({ image: String(r.result) });
-                r.readAsDataURL(f);
-                M("");
+                  selectedFile.size > 2000000 ||
+                  !["image/jpeg", "image/png", "image/webp"].includes(
+                    selectedFile.type,
+                  )
+                ) {
+                  throw new Error("Invalid file");
+                }
+                (await createImageBitmap(selectedFile)).close();
+                const reader = new FileReader();
+                reader.onload = () =>
+                  updateDraft({ image: String(reader.result) });
+                reader.readAsDataURL(selectedFile);
+                setStatusMessage("");
               } catch {
-                e.target.value = "";
-                M("Choose a valid JPG, PNG or WebP under 2 MB.");
+                event.target.value = "";
+                setStatusMessage("Choose a valid JPG, PNG or WebP under 2 MB.");
               }
             }}
           />
         </label>
-        {d.image && (
+
+        {draft.image && (
           <div className="actions wide">
-            <img src={d.image} alt="Selected item" />
+            <img src={draft.image} alt="Selected item preview" />
             <button
               type="button"
               className="btn"
-              disabled={busy}
-              onClick={() => run(true)}
+              disabled={submitting}
+              onClick={() => void handleSubmit(true)}
             >
-              <Sparkles />
+              <Sparkles aria-hidden="true" />
               Analyze photo
             </button>
           </div>
         )}
-        {field("name", "Item name", true)}
-        {field("category", "Category", true)}
-        {field("brand", "Brand")}
-        {field("model", "Model")}
-        {field("color", "Color")}
-        {field("date", "Date and time " + type, true)}
-        {field("description", "Item description", true, true)}
-        {field("location", "Public place or neighborhood", true)}
-        {key ? (
+
+        {renderField("name", "Item name", { required: true })}
+        {renderField("category", "Category", {
+          required: true,
+          list: "reclaim-categories",
+        })}
+        <datalist id="reclaim-categories">
+          {CATEGORY_PRESETS.map((category) => (
+            <option key={category} value={category} />
+          ))}
+        </datalist>
+
+        {renderField("brand", "Brand")}
+        {renderField("model", "Model")}
+        {renderField("color", "Color")}
+        {renderField("date", "Date and time " + type, { required: true })}
+        {renderField("description", "Item description", {
+          required: true,
+          multiline: true,
+        })}
+        {renderField("location", "Public place or neighborhood", {
+          required: true,
+        })}
+
+        {mapsApiKey ? (
           <div
-            ref={map}
+            ref={mapContainerRef}
             className="map wide"
-            aria-label="Click to select location"
+            role="application"
+            aria-label="Interactive map to pick the item location"
           />
         ) : (
           <a
             className="wide"
             href={
               "https://www.google.com/maps/search/?api=1&query=" +
-              encodeURIComponent(d.location || "near me")
+              encodeURIComponent(draft.location || "near me")
             }
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
           >
-            <MapPin />
+            <MapPin aria-hidden="true" />
             Check location in Google Maps
           </a>
         )}
-        {field(
+
+        {renderField(
           "evidence",
           "Private identifying details for verification",
-          true,
-          true,
+          {
+            required: true,
+            multiline: true,
+          },
         )}
         <small className="wide">
           Only include item details such as hidden marks or contents. Never
-          enter passwords or payment details.
+          enter passwords, PINs, or payment details.
         </small>
+
         <div className="wide actions">
-          <button className="btn primary" disabled={busy}>
-            {busy ? "Processing…" : "Submit report"}
+          <button type="submit" className="btn primary" disabled={submitting}>
+            {submitting ? "Processing…" : "Submit report"}
           </button>
-          <button type="button" className="btn" onClick={save}>
+          <button type="button" className="btn" onClick={saveDraft}>
             Save draft
           </button>
           <button
             type="button"
+            className="btn"
             onClick={() => {
-              sessionStorage.removeItem(id);
-              D({});
-              S(null);
-              M("Draft removed.");
-              const f =
-                document.querySelector<HTMLInputElement>("input[type=file]");
-              if (f) f.value = "";
+              sessionStorage.removeItem(storageKey);
+              setDraft({});
+              setCoords(null);
+              setStatusMessage("Draft removed.");
+              if (fileInputRef.current) fileInputRef.current.value = "";
             }}
           >
             Clear draft
           </button>
         </div>
-        <p className="wide" role="status">
-          {msg}
+
+        <p className="wide" role="status" aria-live="polite">
+          {statusMessage}
         </p>
       </form>
     </section>

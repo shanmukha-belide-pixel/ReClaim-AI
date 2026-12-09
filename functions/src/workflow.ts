@@ -4,7 +4,7 @@ import { getMessaging } from "firebase-admin/messaging";
 import { FieldValue } from "firebase-admin/firestore";
 import { logger } from "firebase-functions";
 import { z } from "zod";
-import { hash, rank, Report, similarity } from "./domain";
+import { hash, rank, redactIdentifiers, Report, similarity } from "./domain";
 import {
   db,
   ref,
@@ -15,23 +15,23 @@ import {
   generate,
   notify,
 } from "./services";
-type Item = Report & { owner: string; hasImage: boolean; status: string };
-export function summary(i: Item, id: string) {
+
+type StoredItem = Report & { owner: string; hasImage: boolean; status: string };
+
+/** Produces a redacted public summary safe for browsing and match previews. */
+export function summary(item: StoredItem, itemId: string) {
   return {
-    id,
-    description: i.description.replace(
-      /[a-zA-Z0-9-]*[0-9][a-zA-Z0-9-]{4,}\b|[^\s]+@[^\s]+/g,
-      "[hidden]",
-    ),
-    name: i.name,
-    type: i.type,
-    category: i.category,
-    color: i.color,
-    brand: i.brand,
-    model: i.model,
-    date: i.date.slice(0, 10),
-    status: i.status,
-    location: i.location
+    id: itemId,
+    description: redactIdentifiers(item.description),
+    name: redactIdentifiers(item.name),
+    type: item.type,
+    category: item.category,
+    color: redactIdentifiers(item.color),
+    brand: redactIdentifiers(item.brand),
+    model: redactIdentifiers(item.model),
+    date: item.date.slice(0, 10),
+    status: item.status,
+    location: item.location
       .split(",")
       .slice(-2)
       .join(",")
@@ -39,41 +39,48 @@ export function summary(i: Item, id: string) {
       .trim(),
   };
 }
-async function processItem(id: string) {
-  const item = ref("items", id),
-    i = (await item.get()).data() as Item;
-  if (i.status === "recovered") return;
-  const img = i.hasImage ? (await file(id).download())[0] : undefined;
-  const auto = img ? await inspect(img) : null;
-  const index = ref("vectors", id);
+
+async function processItem(itemId: string) {
+  const itemRef = ref("items", itemId);
+  const currentItem = (await itemRef.get()).data() as StoredItem | undefined;
+  if (!currentItem || currentItem.status === "recovered") return;
+
+  const primaryImage = currentItem.hasImage
+    ? (await file(itemId).download())[0]
+    : undefined;
+  const inspectedAttrs = primaryImage ? await inspect(primaryImage) : null;
+  const vectorRef = ref("vectors", itemId);
   let vector: number[] | undefined = (
-    (await index.get()).get("embedding") as { toArray(): number[] } | undefined
+    (await vectorRef.get()).get("embedding") as
+      { toArray(): number[] } | undefined
   )?.toArray();
+
   if (!vector) {
     vector = await embed(
       [
-        i.name,
-        i.brand,
-        i.model,
-        i.color,
-        i.category,
-        i.description,
-        auto?.description,
+        currentItem.name,
+        currentItem.brand,
+        currentItem.model,
+        currentItem.color,
+        currentItem.category,
+        currentItem.description,
+        inspectedAttrs?.description,
       ]
         .filter(Boolean)
         .join(" "),
     );
-    await index.set({
-      type: i.type,
-      category: i.category.toLowerCase(),
+    await vectorRef.set({
+      type: currentItem.type,
+      category: currentItem.category.toLowerCase(),
       embedding: FieldValue.vector(vector),
-      auto,
+      auto: inspectedAttrs,
     });
   }
+
   const candidates = await db
     .collection("vectors")
-    .where("type", "==", i.type === "lost" ? "found" : "lost")
-    .where("category", "==", i.category.toLowerCase())
+    .where("type", "==", currentItem.type === "lost" ? "found" : "lost")
+    .where("category", "==", currentItem.category.toLowerCase())
     .findNearest({
       vectorField: "embedding",
       queryVector: vector,
@@ -81,132 +88,185 @@ async function processItem(id: string) {
       distanceMeasure: "COSINE",
     })
     .get();
-  for (const candidate of candidates.docs) {
-    const other = ref("items", candidate.id),
-      j = (await other.get()).data() as Item;
-    if (!j || j.owner === i.owner || j.status === "recovered") continue;
-    const [lost, found, lostId, foundId] =
-      i.type === "lost" ? [i, j, id, candidate.id] : [j, i, candidate.id, id];
-    const matchId = hash(lostId + foundId),
-      match = ref("matches", matchId);
-    if ((await match.get()).exists) continue;
-    const text = similarity(vector, candidate.get("embedding").toArray());
-    if (rank(lost, found, text, img && j.hasImage ? 1 : undefined).score < 65)
+
+  for (const candidateDoc of candidates.docs) {
+    const otherRef = ref("items", candidateDoc.id);
+    const otherItem = (await otherRef.get()).data() as StoredItem | undefined;
+    if (
+      !otherItem ||
+      otherItem.owner === currentItem.owner ||
+      otherItem.status === "recovered"
+    ) {
       continue;
-    const visual =
-      img && j.hasImage
+    }
+
+    const [lostItem, foundItem, lostId, foundId] =
+      currentItem.type === "lost"
+        ? [currentItem, otherItem, itemId, candidateDoc.id]
+        : [otherItem, currentItem, candidateDoc.id, itemId];
+    const matchId = hash(lostId + foundId);
+    const matchRef = ref("matches", matchId);
+    if ((await matchRef.get()).exists) continue;
+
+    const textScore = similarity(
+      vector,
+      candidateDoc.get("embedding").toArray(),
+    );
+    if (
+      rank(
+        lostItem,
+        foundItem,
+        textScore,
+        primaryImage && otherItem.hasImage ? 1 : undefined,
+      ).score < 65
+    ) {
+      continue;
+    }
+
+    const visualScore =
+      primaryImage && otherItem.hasImage
         ? (
             await generate(
               'Compare the visible items. Return {"similarity": number} from 0 (unrelated) to 1 (visually identical).',
               {},
               z.object({ similarity: z.number().min(0).max(1) }).strict(),
-              [img, (await file(candidate.id).download())[0]],
+              [primaryImage, (await file(candidateDoc.id).download())[0]],
             )
           ).similarity
         : undefined;
-    const result = rank(lost, found, text, visual);
-    if (result.score < 65) continue;
-    await db.runTransaction(async (t) => {
-      const [old, a, b] = await t.getAll(match, item, other);
+
+    const matchResult = rank(lostItem, foundItem, textScore, visualScore);
+    if (matchResult.score < 65) continue;
+
+    await db.runTransaction(async (transaction) => {
+      const [existingMatch, primarySnap, otherSnap] = await transaction.getAll(
+        matchRef,
+        itemRef,
+        otherRef,
+      );
       if (
-        old.exists ||
-        [a, b].some((x) => x.get("status") === "recovered" || x.get("reserved"))
-      )
+        existingMatch.exists ||
+        [primarySnap, otherSnap].some(
+          (snap) => snap.get("status") === "recovered" || snap.get("reserved"),
+        )
+      ) {
         return;
-      t.create(match, {
-        ...result,
+      }
+      transaction.create(matchRef, {
+        ...matchResult,
         lostId,
         foundId,
-        lost: summary(lost, lostId),
-        found: summary(found, foundId),
-        claimant: lost.owner,
-        finder: found.owner,
-        users: [lost.owner, found.owner],
+        lost: summary(lostItem, lostId),
+        found: summary(foundItem, foundId),
+        claimant: lostItem.owner,
+        finder: foundItem.owner,
+        users: [lostItem.owner, foundItem.owner],
         createdAt: Date.now(),
       });
-      for (const r of [item, other]) t.update(r, { status: "match found" });
-      for (const u of [lost.owner, found.owner])
-        notify(t, matchId, u, "A new item match is ready to review.");
+      for (const targetRef of [itemRef, otherRef]) {
+        transaction.update(targetRef, { status: "match found" });
+      }
+      for (const recipientUid of [lostItem.owner, foundItem.owner]) {
+        notify(
+          transaction,
+          matchId,
+          recipientUid,
+          "A new item match is ready to review.",
+        );
+      }
     });
   }
-  await db.runTransaction(async (t) => {
-    const doc = await t.get(item);
+
+  await db.runTransaction(async (transaction) => {
+    const doc = await transaction.get(itemRef);
     if (
       ["analyzing", "reported", "retry queued", "analysis failed"].includes(
         doc.get("status"),
       )
-    )
-      t.update(item, { status: "searching" });
+    ) {
+      transaction.update(itemRef, { status: "searching" });
+    }
   });
 }
-async function work(id: string) {
-  const job = ref("workflowJobs", id);
-  const attempt = await db.runTransaction(async (t) => {
-    const snap = await t.get(job);
+
+async function runWorkflowJob(jobId: string) {
+  const jobRef = ref("workflowJobs", jobId);
+  const attempt = await db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(jobRef);
     if (
       !snap.exists ||
       snap.get("due") > Date.now() ||
       snap.get("attempt") >= 4
-    )
+    ) {
       return 0;
-    const n = snap.get("attempt") + 1;
-    t.update(job, { attempt: n, due: Date.now() + 600000 });
-    return n;
+    }
+    const nextAttempt = snap.get("attempt") + 1;
+    transaction.update(jobRef, {
+      attempt: nextAttempt,
+      due: Date.now() + 600000,
+    });
+    return nextAttempt;
   });
   if (!attempt) return;
+
   try {
-    await processItem(id);
-    await job.update({ state: "done", due: FieldValue.delete() });
-    logger.info("Report processed", { id, attempt });
-  } catch (e) {
+    await processItem(jobId);
+    await jobRef.update({ state: "done", due: FieldValue.delete() });
+    logger.info("Report processed", { id: jobId, attempt });
+  } catch (error) {
     logger.error("Processing failed", {
-      id,
+      id: jobId,
       attempt,
-      reason: e instanceof Error ? e.name : "unknown",
+      reason: error instanceof Error ? error.name : "unknown",
     });
-    await job.update({
+    await jobRef.update({
       state: attempt >= 4 ? "failed" : "queued",
       due:
         attempt >= 4 ? FieldValue.delete() : Date.now() + 60000 * 2 ** attempt,
     });
-    await db.runTransaction(async (t) => {
-      const item = ref("items", id);
+    await db.runTransaction(async (transaction) => {
+      const itemRef = ref("items", jobId);
       if (
         ["analyzing", "reported", "retry queued"].includes(
-          (await t.get(item)).get("status"),
+          (await transaction.get(itemRef)).get("status"),
         )
-      )
-        t.update(item, {
+      ) {
+        transaction.update(itemRef, {
           status: attempt >= 4 ? "analysis failed" : "retry queued",
         });
+      }
     });
   }
 }
+
 const options = {
   secrets: [secret],
   timeoutSeconds: 540,
   memory: "512MiB" as const,
   maxInstances: 6,
 };
+
 export const analyzeReport = onDocumentCreated(
   { ...options, document: "workflowJobs/{id}" },
-  (e) => work(e.params.id),
+  (event) => runWorkflowJob(event.params.id),
 );
+
 export const retryJobs = onSchedule(
   { ...options, schedule: "every 5 minutes" },
   async () => {
-    const due = await db
+    const dueJobs = await db
       .collection("workflowJobs")
       .where("due", "<=", Date.now())
       .limit(4)
       .get();
-    await Promise.all(due.docs.map((d) => work(d.id)));
+    await Promise.all(dueJobs.docs.map((doc) => runWorkflowJob(doc.id)));
   },
 );
+
 export const pushNotification = onDocumentCreated(
   { document: "notifications/{id}", retry: true },
-  async (e) => {
-    const data = e.data?.data();
+  async (event) => {
+    const data = event.data?.data();
     if (!data || Date.now() - data.createdAt > 3600000) return;
     const token = (await ref("users", data.uid).get()).get("token");
     if (!token) return;
@@ -214,10 +274,10 @@ export const pushNotification = onDocumentCreated(
       await getMessaging().send({
         token,
         notification: { title: "ReClaim AI", body: data.text },
-        webpush: { notification: { tag: e.params.id } },
+        webpush: { notification: { tag: event.params.id } },
       });
     } catch (error) {
-      await e.data?.ref.update({ pushFailed: true });
+      await event.data?.ref.update({ pushFailed: true });
       throw error;
     }
   },

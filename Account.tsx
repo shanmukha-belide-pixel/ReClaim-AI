@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { signOut, updateProfile, type User } from "firebase/auth";
 import {
   Bell,
@@ -6,63 +6,40 @@ import {
   ClipboardList,
   Handshake,
   LayoutDashboard,
+  Pencil,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from "lucide-react";
+import { api, auth, enablePush } from "./client";
+import { ClaimCard } from "./ClaimCard";
 import {
-  api,
-  auth,
-  enablePush,
+  LOCAL_CHANGE_EVENT,
+  answerLocalClaim,
+  createLocalClaim,
+  deleteLocalItem,
+  generateLocalCode,
   getLocalDashboard,
+  getLocalItems,
   markLocalAlertRead,
-} from "./client";
+  redeemLocalCode,
+  reviewLocalClaim,
+  scheduleLocalHandover,
+  updateLocalItem,
+  type DashboardData,
+  type ItemSummary,
+} from "./guestStore";
 import "./account.css";
 
-type Props = { go: (page: string) => void; user: User | null; page: string };
+type AccountProps = {
+  go: (page: string) => void;
+  user: User | null;
+  page: string;
+};
+
 type RecordBase = { id: string; createdAt: number };
-type Item = RecordBase & {
-  color: string;
-  brand: string;
-  model: string;
-  name: string;
-  location: string;
-  date: string;
-  status: string;
-  type: string;
-  description: string;
-};
-type Match = RecordBase & {
-  claimant: string;
-  lostId: string;
-  foundId: string;
-  score: number;
-  reasons: string[];
-  lost: Item;
-  found: Item;
-};
-type Claim = RecordBase & {
-  matchId: string;
-  lostId: string;
-  foundId: string;
-  claimant: string;
-  finder: string;
-  status: string;
-  questions: string[];
-  answers?: string[];
-  result?: { assessment: string };
-  meeting?: string;
-  name: string;
-};
-type Alert = RecordBase & { text: string; read: boolean };
-type Message = RecordBase & { sender: string; text: string };
-type Dashboard = {
-  items: Item[];
-  matches: Match[];
-  claims: Claim[];
-  notifications: Alert[];
-  admin: boolean;
-};
+
 type Metrics = {
   lost: number;
   found: number;
@@ -80,82 +57,16 @@ type Metrics = {
     claimId?: string;
   })[];
 };
-function failure(e: unknown) {
-  const code = (e as { code?: string })?.code;
+
+function formatFailure(error: unknown) {
+  const code = (error as { code?: string })?.code;
   if (code === "auth/invalid-credential")
     return "Check your email address and password and try again.";
   if (code === "auth/popup-closed-by-user")
     return "Google sign-in was cancelled.";
-  return e instanceof Error ? e.message : "Unable to finish. Please try again.";
-}
-
-function Conversation({ id, uid }: { id: string; uid: string }) {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function load() {
-    try {
-      setMessages(await api({ action: "messages", claimId: id }));
-      setNotice("");
-    } catch (e) {
-      setNotice(failure(e));
-    }
-  }
-  useEffect(() => {
-    void load();
-  }, [id]);
-  async function send(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const form = e.currentTarget;
-    setBusy(true);
-    try {
-      await api({
-        action: "send",
-        claimId: id,
-        text: new FormData(form).get("text"),
-      });
-      form.reset();
-      await load();
-    } catch (error) {
-      setNotice(failure(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="rc-chat">
-      <div className="rc-between">
-        <strong>Private messages</strong>
-        <button className="rc-link" onClick={() => void load()}>
-          Refresh messages
-        </button>
-      </div>
-      <p>
-        Agree on a busy public meeting place. Keep your code private until you
-        receive your item.
-      </p>
-      {messages.map((m) => (
-        <p key={m.id}>
-          <b>
-            {m.sender === uid ? "You" : "Other participant"} ·{" "}
-            {new Date(m.createdAt).toLocaleString()}
-          </b>
-          <br />
-          {m.text}
-        </p>
-      ))}
-      <form onSubmit={send}>
-        <label>
-          Message
-          <input name="text" maxLength={500} required />
-        </label>
-        <button disabled={busy} className="btn">
-          Send message
-        </button>
-      </form>
-      <span role="status">{notice}</span>
-    </div>
-  );
+  return error instanceof Error
+    ? error.message
+    : "Unable to finish. Please try again.";
 }
 
 function Stats({ values }: { values: Record<string, string | number> }) {
@@ -171,125 +82,179 @@ function Stats({ values }: { values: Record<string, string | number> }) {
   );
 }
 
-export default function Account(props: Props) {
-  const { page, go, user } = props;
-  const [data, setData] = useState<Dashboard>();
+/** Dashboard workspace supporting Overview, Matches, Claims, Notifications, Profile, and Admin views without requiring login. */
+export default function Account({ page, go, user }: AccountProps) {
+  const guestMode = !auth || !user;
+  const uid = user?.uid || "guest";
+  const [data, setData] = useState<DashboardData>();
   const [metrics, setMetrics] = useState<Metrics>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const [code, setCode] = useState<{ id: string; value: string }>();
-  const [chat, setChat] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState<{
+    id: string;
+    value: string;
+  }>();
+  const [activeChatId, setActiveChatId] = useState("");
+  const [editingItem, setEditingItem] = useState<ItemSummary | null>(null);
+
   async function refresh() {
-    if (!auth || !user) {
+    if (guestMode) {
       setData(getLocalDashboard());
       return;
     }
-    const next: Dashboard = await api({ action: "dashboard" });
+    const next = await api<DashboardData>({ action: "dashboard" });
     if (auth?.currentUser?.uid !== user.uid) return;
     setData(next);
-    if (page === "admin" && next.admin)
-      setMetrics(await api({ action: "admin" }));
+    if (page === "admin" && next.admin) {
+      setMetrics(await api<Metrics>({ action: "admin" }));
+    }
   }
-  async function run(fn: () => Promise<unknown>, success = "") {
+
+  async function runTask(task: () => Promise<unknown>, successMessage = "") {
     setBusy(true);
     setNotice("");
     try {
-      await fn();
-      setNotice(success);
-    } catch (e) {
-      setNotice(failure(e));
+      await task();
+      setNotice(successMessage);
+    } catch (error) {
+      setNotice(formatFailure(error));
     } finally {
       setBusy(false);
     }
   }
+
   useEffect(() => {
-    setData(undefined);
     setMetrics(undefined);
-    setCode(undefined);
-    setChat("");
-    void run(refresh);
+    setRecoveryCode(undefined);
+    setActiveChatId("");
+    setEditingItem(null);
+    void runTask(refresh);
   }, [page, user?.uid]);
-  function act(
+
+  useEffect(() => {
+    if (!guestMode) return;
+    const syncLocal = () => setData(getLocalDashboard());
+    window.addEventListener(LOCAL_CHANGE_EVENT, syncLocal);
+    window.addEventListener("storage", syncLocal);
+    return () => {
+      window.removeEventListener(LOCAL_CHANGE_EVENT, syncLocal);
+      window.removeEventListener("storage", syncLocal);
+    };
+  }, [guestMode]);
+
+  function handleAction(
     action: string,
     payload: Record<string, unknown>,
-    success: string,
+    successMessage: string,
   ) {
-    void run(async () => {
-      if (!auth || !user) {
+    void runTask(async () => {
+      if (guestMode) {
+        const claimId = String(payload.claimId || "");
         if (action === "read") markLocalAlertRead(String(payload.id));
+        else if (action === "claim") {
+          createLocalClaim(String(payload.matchId));
+          go("claims");
+          return;
+        } else if (action === "answer") {
+          answerLocalClaim(claimId, payload.answers as string[]);
+        } else if (action === "review") {
+          reviewLocalClaim(
+            claimId,
+            payload.decision as "approved" | "rejected" | "disputed",
+          );
+        } else if (action === "schedule") {
+          scheduleLocalHandover(claimId, String(payload.meeting || ""));
+        } else if (action === "code") {
+          setRecoveryCode({ id: claimId, value: generateLocalCode(claimId) });
+        } else if (action === "recover") {
+          redeemLocalCode(claimId, String(payload.code || ""));
+        }
         await refresh();
         return;
       }
-      const result = await api({ action, ...payload });
-      if (action === "code")
-        setCode({ id: String(payload.claimId), value: result.code });
+
+      const result = await api<{ code?: string }>({ action, ...payload });
+      if (action === "code" && result.code) {
+        setRecoveryCode({ id: String(payload.claimId), value: result.code });
+      }
       if (action === "claim") {
         go("claims");
         return;
       }
       await refresh();
-    }, success);
+    }, successMessage);
   }
-  const uid = user?.uid || "guest";
-  const unread = data?.notifications.filter((n) => !n.read).length || 0;
+
+  const unreadCount =
+    data?.notifications.filter((alert) => !alert.read).length || 0;
   const navigation = [
     ["dashboard", "Overview", LayoutDashboard],
     ["matches", "Matches", Sparkles],
     ["claims", "Claims", Handshake],
     [
       "notifications",
-      "Notifications" + (unread ? " (" + unread + ")" : ""),
+      "Notifications" + (unreadCount ? ` (${unreadCount})` : ""),
       Bell,
     ],
     ...(user ? ([["profile", "Profile", CircleUserRound]] as const) : []),
-    ...(data?.admin ? [["admin", "Admin", ShieldCheck] as const] : []),
+    ...(data?.admin ? ([["admin", "Admin", ShieldCheck]] as const) : []),
   ] as const;
+
+  const currentHeading =
+    navigation.find(([key]) => key === page)?.[1] || "Dashboard";
+
   return (
-    <section className="rc-account">
-      <div className="rc-nav">
+    <section className="rc-account" aria-labelledby="dashboard-heading">
+      <nav className="rc-nav" aria-label="Dashboard sections">
         {navigation.map(([key, title, Icon]) => (
           <button
+            type="button"
             key={key}
             aria-current={page === key ? "page" : undefined}
             onClick={() => go(key)}
           >
-            <Icon size={17} />
+            <Icon size={17} aria-hidden="true" />
             {title}
           </button>
         ))}
-      </div>
+      </nav>
+
       <div className="rc-between">
-        <h1>{navigation.find((n) => n[0] === page)?.[1] || "My account"}</h1>
+        <h1 id="dashboard-heading">{currentHeading}</h1>
         <button
+          type="button"
           className="btn"
           disabled={busy}
-          onClick={() => void run(refresh)}
+          onClick={() => void runTask(refresh, "Dashboard refreshed.")}
         >
-          <RefreshCw size={15} /> Refresh
+          <RefreshCw size={15} aria-hidden="true" /> Refresh
         </button>
       </div>
-      <div role="status" className="rc-status">
+
+      <div role="status" aria-live="polite" className="rc-status">
         {busy ? "Working…" : notice}
       </div>
+
       {page === "profile" && user && (
         <div className="rc-card">
           <h2>{user.displayName || "Your profile"}</h2>
           <p>{user.email}</p>
           <form
-            onSubmit={(e) => {
-              e.preventDefault();
+            onSubmit={(event) => {
+              event.preventDefault();
               const name = String(
-                new FormData(e.currentTarget).get("name"),
+                new FormData(event.currentTarget).get("name") || "",
               ).trim();
-              void run(
+              void runTask(
                 () => updateProfile(user, { displayName: name }),
                 "Profile updated.",
               );
             }}
           >
-            <label>
-              Display name
+            <label htmlFor="profile-display-name">
+              <span>Display name</span>
               <input
+                id="profile-display-name"
                 name="name"
                 required
                 maxLength={60}
@@ -297,14 +262,14 @@ export default function Account(props: Props) {
               />
             </label>
             <div className="rc-actions">
-              <button className="btn primary" disabled={busy}>
+              <button type="submit" className="btn primary" disabled={busy}>
                 Save profile
               </button>
               <button
                 type="button"
                 className="btn"
                 onClick={() =>
-                  void run(async () => {
+                  void runTask(async () => {
                     if (auth) await signOut(auth);
                     sessionStorage.removeItem("draft-lost");
                     sessionStorage.removeItem("draft-found");
@@ -319,6 +284,7 @@ export default function Account(props: Props) {
           </form>
         </div>
       )}
+
       {data && (
         <fieldset disabled={busy}>
           {page === "dashboard" && (
@@ -328,45 +294,195 @@ export default function Account(props: Props) {
                   "My reports": data.items.length,
                   Matches: data.matches.length,
                   "Active claims": data.claims.filter(
-                    (c) => !["recovered", "rejected"].includes(c.status),
+                    (claim) =>
+                      !["recovered", "rejected"].includes(claim.status),
                   ).length,
-                  Recovered: data.items.filter((i) => i.status === "recovered")
-                    .length,
+                  Recovered: data.items.filter(
+                    (item) => item.status === "recovered",
+                  ).length,
                 }}
               />
               <div className="rc-between">
                 <h2>Recent reports</h2>
                 <div className="rc-actions">
-                  <button className="btn primary" onClick={() => go("lost")}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => go("lost")}
+                  >
                     Report lost
                   </button>
-                  <button className="btn" onClick={() => go("found")}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => go("found")}
+                  >
                     Report found
                   </button>
                 </div>
               </div>
+
               {!data.items.length && (
                 <div className="rc-card">
-                  <ClipboardList />
+                  <ClipboardList aria-hidden="true" />
                   <h3>No reports yet</h3>
                   <p>Report an item to start searching for a match.</p>
                 </div>
               )}
-              {data.items.map((i) => (
-                <article key={i.id} className="rc-card">
-                  <div className="rc-between">
-                    <h3>{i.name}</h3>
-                    <span>
-                      {i.type} · {i.status}
-                    </span>
-                  </div>
-                  <p>
-                    {i.location} · {new Date(i.date).toLocaleDateString()}
-                  </p>
-                </article>
-              ))}
+
+              {data.items.map((item) => {
+                const isEditable =
+                  item.status !== "recovered" && !item.reserved;
+                const localRecord = guestMode
+                  ? getLocalItems().find((raw) => raw.id === item.id)
+                  : undefined;
+
+                return (
+                  <article key={item.id} className="rc-card">
+                    <div className="rc-between">
+                      <h3>{item.name}</h3>
+                      <span>
+                        {item.type} · {item.status}
+                      </span>
+                    </div>
+                    <p>
+                      {item.location} ·{" "}
+                      {new Date(item.date).toLocaleDateString()}
+                    </p>
+                    {guestMode && isEditable && editingItem?.id === item.id && (
+                      <form
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          const form = new FormData(event.currentTarget);
+                          void runTask(async () => {
+                            updateLocalItem(item.id, {
+                              name: String(form.get("name") || ""),
+                              category: String(form.get("category") || ""),
+                              brand: String(form.get("brand") || ""),
+                              model: String(form.get("model") || ""),
+                              color: String(form.get("color") || ""),
+                              date: item.date,
+                              description: String(
+                                form.get("description") || "",
+                              ),
+                              location: String(form.get("location") || ""),
+                              evidence: String(form.get("evidence") || ""),
+                            });
+                            setEditingItem(null);
+                            await refresh();
+                          }, "Report updated and matches refreshed.");
+                        }}
+                      >
+                        <label htmlFor={`edit-name-${item.id}`}>
+                          <span>Item name</span>
+                          <input
+                            id={`edit-name-${item.id}`}
+                            name="name"
+                            required
+                            defaultValue={localRecord?.name || item.name}
+                          />
+                        </label>
+                        <label htmlFor={`edit-category-${item.id}`}>
+                          <span>Category</span>
+                          <input
+                            id={`edit-category-${item.id}`}
+                            name="category"
+                            required
+                            defaultValue={
+                              localRecord?.category || item.category
+                            }
+                          />
+                        </label>
+                        <label htmlFor={`edit-location-${item.id}`}>
+                          <span>Public place or neighborhood</span>
+                          <input
+                            id={`edit-location-${item.id}`}
+                            name="location"
+                            required
+                            defaultValue={
+                              localRecord?.location || item.location
+                            }
+                          />
+                        </label>
+                        <label htmlFor={`edit-description-${item.id}`}>
+                          <span>Item description</span>
+                          <textarea
+                            id={`edit-description-${item.id}`}
+                            name="description"
+                            required
+                            defaultValue={
+                              localRecord?.description || item.description
+                            }
+                          />
+                        </label>
+                        <label htmlFor={`edit-evidence-${item.id}`}>
+                          <span>Private identifying details</span>
+                          <input
+                            id={`edit-evidence-${item.id}`}
+                            name="evidence"
+                            required
+                            defaultValue={localRecord?.evidence || ""}
+                          />
+                        </label>
+                        <input
+                          type="hidden"
+                          name="brand"
+                          value={localRecord?.brand || item.brand}
+                        />
+                        <input
+                          type="hidden"
+                          name="model"
+                          value={localRecord?.model || item.model}
+                        />
+                        <input
+                          type="hidden"
+                          name="color"
+                          value={localRecord?.color || item.color}
+                        />
+                        <div className="rc-actions">
+                          <button type="submit" className="btn primary">
+                            Save changes
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => setEditingItem(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {guestMode && isEditable && editingItem?.id !== item.id && (
+                      <div className="rc-actions">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setEditingItem(item)}
+                        >
+                          <Pencil size={15} aria-hidden="true" /> Edit report
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            void runTask(async () => {
+                              deleteLocalItem(item.id);
+                              await refresh();
+                            }, "Report deleted.")
+                          }
+                        >
+                          <Trash2 size={15} aria-hidden="true" /> Delete
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </>
           )}
+
           {page === "matches" && (
             <>
               <p>
@@ -380,267 +496,125 @@ export default function Account(props: Props) {
               )}
               {[...data.matches]
                 .sort((a, b) => b.score - a.score)
-                .map((m) => {
-                  const mine = m.claimant === uid,
-                    item = mine ? m.found : m.lost,
-                    existing = data.claims.find((c) => c.matchId === m.id);
+                .map((match) => {
+                  const isClaimant = guestMode || match.claimant === uid;
+                  const targetItem = isClaimant ? match.found : match.lost;
+                  const existingClaim = data.claims.find(
+                    (claim) => claim.matchId === match.id,
+                  );
+
                   return (
-                    <article key={m.id} className="rc-card">
+                    <article key={match.id} className="rc-card">
                       <div className="rc-between">
-                        <h2>{item.name}</h2>
+                        <h2>{targetItem.name}</h2>
                         <strong>
-                          {m.score}% ·{" "}
-                          {m.score >= 85
+                          {match.score}% ·{" "}
+                          {match.score >= 85
                             ? "High confidence"
-                            : m.score >= 65
+                            : match.score >= 65
                               ? "Potential match"
                               : "Low confidence"}
                         </strong>
                       </div>
                       <p>
-                        {item.location} ·{" "}
-                        {new Date(item.date).toLocaleDateString()}
+                        {targetItem.location} ·{" "}
+                        {new Date(targetItem.date).toLocaleDateString()}
                       </p>
                       <p>
-                        {[item.color, item.brand, item.model]
+                        {[targetItem.color, targetItem.brand, targetItem.model]
                           .filter(Boolean)
                           .join(" · ")}
                       </p>
-                      <p>{m.reasons.join(" · ")}</p>
-                      {existing ? (
-                        <button className="btn" onClick={() => go("claims")}>
+                      <p>{match.reasons.join(" · ")}</p>
+                      {existingClaim ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => go("claims")}
+                        >
                           View claim
                         </button>
                       ) : (
-                        mine &&
-                        (user ? (
+                        isClaimant && (
                           <button
+                            type="button"
                             className="btn primary"
-                            onClick={() => act("claim", { matchId: m.id }, "")}
+                            onClick={() =>
+                              handleAction("claim", { matchId: match.id }, "")
+                            }
                           >
                             Verify ownership
                           </button>
-                        ) : (
-                          <span>
-                            Potential match found between your local reports.
-                          </span>
-                        ))
+                        )
                       )}
                     </article>
                   );
                 })}
             </>
           )}
+
           {page === "claims" && (
             <>
               {!data.claims.length && (
                 <div className="rc-card">
                   No claims yet.{" "}
-                  <button className="rc-link" onClick={() => go("matches")}>
+                  <button
+                    type="button"
+                    className="rc-link"
+                    onClick={() => go("matches")}
+                  >
                     Check matches
                   </button>
                 </div>
               )}
-              {data.claims.map((c) => {
-                const mine = c.claimant === uid,
-                  finder = c.finder === uid;
-                const claimId = c.id;
-                return (
-                  <article key={claimId} className="rc-card">
-                    <div className="rc-between">
-                      <h2>{c.name}</h2>
-                      <strong>{c.status}</strong>
-                    </div>
-                    {mine && c.status === "verification pending" && (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const form = new FormData(e.currentTarget);
-                          act(
-                            "answer",
-                            {
-                              claimId,
-                              answers: c.questions.map((_, i) =>
-                                form.get(String(i)),
-                              ),
-                            },
-                            "Answers submitted for review.",
-                          );
-                        }}
-                      >
-                        <p>
-                          Describe details only the owner would know. Never
-                          include passwords or PINs.
-                        </p>
-                        {c.questions.map((q, i) => (
-                          <label key={i}>
-                            {q}
-                            <input name={String(i)} required maxLength={300} />
-                          </label>
-                        ))}
-                        <button className="btn primary">Submit answers</button>
-                      </form>
-                    )}
-                    {(finder || data.admin) &&
-                      ["under review", "disputed"].includes(c.status) && (
-                        <>
-                          {c.questions.map((q, i) => (
-                            <p key={i}>
-                              <b>{q}</b>
-                              <br />
-                              {c.answers?.[i]}
-                            </p>
-                          ))}
-                          <p>
-                            Assessment ·{" "}
-                            {c.result?.assessment || "Manual review required"}
-                          </p>
-                          <div className="rc-actions">
-                            {(
-                              ["approved", "rejected", "disputed"] as const
-                            ).map((decision, i) => (
-                              <button
-                                className="btn"
-                                key={decision}
-                                onClick={() =>
-                                  act(
-                                    "review",
-                                    { claimId, decision },
-                                    "Review saved.",
-                                  )
-                                }
-                              >
-                                {["Approve", "Reject", "Dispute"][i]}
-                              </button>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    {["approved", "handover scheduled"].includes(c.status) && (
-                      <>
-                        <button
-                          className="rc-link"
-                          onClick={() =>
-                            setChat(chat === claimId ? "" : claimId)
-                          }
-                        >
-                          {chat === claimId
-                            ? "Close messages"
-                            : "Open private messages"}
-                        </button>
-                        {chat === claimId && (
-                          <Conversation uid={uid} id={claimId} />
-                        )}
-                        {c.status === "approved" ? (
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              act(
-                                "schedule",
-                                {
-                                  claimId,
-                                  meeting: new FormData(e.currentTarget).get(
-                                    "meeting",
-                                  ),
-                                },
-                                "Handover scheduled.",
-                              );
-                            }}
-                          >
-                            <label>
-                              Agreed public meeting place and time
-                              <input
-                                required
-                                name="meeting"
-                                minLength={5}
-                                maxLength={180}
-                              />
-                            </label>
-                            <button className="btn">Schedule handover</button>
-                          </form>
-                        ) : (
-                          <>
-                            <p>Meeting · {c.meeting}</p>
-                            {mine && (
-                              <>
-                                <p>
-                                  Only share the code once you have the item. A
-                                  new code expires in 10 minutes.
-                                </p>
-                                <button
-                                  className="btn primary"
-                                  onClick={() => act("code", { claimId }, "")}
-                                >
-                                  Generate recovery code
-                                </button>
-                                {code?.id === claimId && (
-                                  <h3 role="status">{code.value}</h3>
-                                )}
-                              </>
-                            )}
-                            {finder && (
-                              <form
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  act(
-                                    "recover",
-                                    {
-                                      claimId,
-                                      code: new FormData(e.currentTarget).get(
-                                        "code",
-                                      ),
-                                    },
-                                    "Recovery confirmed.",
-                                  );
-                                }}
-                              >
-                                <label>
-                                  Recovery code
-                                  <input
-                                    name="code"
-                                    pattern="[0-9]{6}"
-                                    inputMode="numeric"
-                                    maxLength={6}
-                                    required
-                                    autoComplete="off"
-                                  />
-                                </label>
-                                <button className="btn primary">
-                                  Confirm recovery
-                                </button>
-                              </form>
-                            )}
-                          </>
-                        )}
-                      </>
-                    )}
-                  </article>
-                );
-              })}
+              {data.claims.map((claim) => (
+                <ClaimCard
+                  key={claim.id}
+                  claim={claim}
+                  uid={uid}
+                  guestMode={guestMode}
+                  isAdmin={data.admin}
+                  activeChatId={activeChatId}
+                  recoveryCode={recoveryCode}
+                  onToggleChat={(claimId) =>
+                    setActiveChatId(activeChatId === claimId ? "" : claimId)
+                  }
+                  onAction={handleAction}
+                  onRefresh={refresh}
+                  formatError={formatFailure}
+                />
+              ))}
             </>
           )}
+
           {page === "notifications" && (
             <>
               {user && (
                 <button
+                  type="button"
                   className="btn"
                   onClick={() =>
-                    void run(enablePush, "Push notifications enabled.")
+                    void runTask(enablePush, "Push notifications enabled.")
                   }
                 >
                   Enable push notifications
                 </button>
               )}
               {!data.notifications.length && <p>No alerts yet.</p>}
-              {data.notifications.map((n) => (
-                <article key={n.id} className="rc-card">
-                  <strong>{n.text}</strong>
-                  <p>{new Date(n.createdAt).toLocaleString()}</p>
-                  {!n.read && (
+              {data.notifications.map((alert) => (
+                <article key={alert.id} className="rc-card">
+                  <strong>{alert.text}</strong>
+                  <p>{new Date(alert.createdAt).toLocaleString()}</p>
+                  {!alert.read && (
                     <button
+                      type="button"
                       className="rc-link"
                       onClick={() =>
-                        act("read", { id: n.id }, "Marked as read.")
+                        handleAction(
+                          "read",
+                          { id: alert.id },
+                          "Marked as read.",
+                        )
                       }
                     >
                       Mark as read
@@ -650,6 +624,7 @@ export default function Account(props: Props) {
               ))}
             </>
           )}
+
           {page === "admin" &&
             (!data.admin ? (
               <p>Administrator access required.</p>
@@ -662,8 +637,7 @@ export default function Account(props: Props) {
                       Found: metrics.found,
                       Recovered: metrics.recovered,
                       "Recovery rate": metrics.lost
-                        ? Math.round((100 * metrics.recovered) / metrics.lost) +
-                          "%"
+                        ? `${Math.round((100 * metrics.recovered) / metrics.lost)}%`
                         : "—",
                       Matches: metrics.matches,
                       Pending: metrics.pending,
@@ -674,16 +648,16 @@ export default function Account(props: Props) {
                     }}
                   />
                   <h2>Audit history</h2>
-                  {metrics.logs.map((log) => (
-                    <div className="rc-card" key={log.id}>
-                      <strong>{log.action}</strong> ·{" "}
-                      {new Date(log.createdAt).toLocaleString()}
+                  {metrics.logs.map((entry) => (
+                    <div className="rc-card" key={entry.id}>
+                      <strong>{entry.action}</strong> ·{" "}
+                      {new Date(entry.createdAt).toLocaleString()}
                       <p>
-                        Account {log.uid}
+                        Account {entry.uid}
                         <br />
-                        {log.claimId
-                          ? "Claim " + log.claimId
-                          : "Item " + log.itemId}
+                        {entry.claimId
+                          ? "Claim " + entry.claimId
+                          : "Item " + entry.itemId}
                       </p>
                     </div>
                   ))}

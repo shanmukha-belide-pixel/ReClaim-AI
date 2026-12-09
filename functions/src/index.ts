@@ -3,116 +3,177 @@ import { z } from "zod";
 import { db, ref, list, secret, check, file, photo, inspect } from "./services";
 import { summary } from "./workflow";
 import { claims, identifier } from "./claims";
-import { hash, report } from "./domain";
+import { hash, report, reportEdit } from "./domain";
+
 export { analyzeReport, retryJobs, pushNotification } from "./workflow";
+
 const collection = (name: string) => db.collection(name);
-const count = async (q: FirebaseFirestore.Query) =>
-  (await q.count().get()).data().count;
+const count = async (query: FirebaseFirestore.Query) =>
+  (await query.count().get()).data().count;
+
 export const api = onCall(
   { secrets: [secret], memory: "512MiB", timeoutSeconds: 90, maxInstances: 10 },
   async (request) => {
     try {
-      const d = z.record(z.unknown()).parse(request.data),
-        a = z.string().parse(d.action);
-      if (a === "browse") {
-        let q = collection("items").orderBy("createdAt", "desc").limit(60);
-        if (d.before) q = q.startAfter(z.number().parse(d.before));
-        const docs = (await q.get()).docs.filter(
-          (s) => s.get("status") !== "recovered" && !s.get("reserved"),
+      const payload = z.record(z.unknown()).parse(request.data);
+      const action = z.string().parse(payload.action);
+
+      if (action === "browse") {
+        let query = collection("items").orderBy("createdAt", "desc").limit(60);
+        if (payload.before) {
+          query = query.startAfter(z.number().parse(payload.before));
+        }
+        const docs = (await query.get()).docs.filter(
+          (snap) => snap.get("status") !== "recovered" && !snap.get("reserved"),
         );
-        return docs.map((s) => ({
-          ...summary(s.data() as Parameters<typeof summary>[0], s.id),
-          createdAt: s.get("createdAt"),
+        return docs.map((snap) => ({
+          ...summary(snap.data() as Parameters<typeof summary>[0], snap.id),
+          createdAt: snap.get("createdAt"),
         }));
       }
-      const uid = request.auth?.uid,
-        admin = request.auth?.token.admin === true;
-      if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
-      const user = ref("users", uid);
-      await db.runTransaction(async (t) => {
-        const old = await t.get(user),
-          minute = Math.floor(Date.now() / 60000),
-          expensive = ["analyze", "report", "claim", "answer"].includes(a);
-        const calls = old.get("minute") === minute ? old.get("calls") || 0 : 0;
-        const ai = old.get("minute") === minute ? old.get("ai") || 0 : 0;
+
+      const userId = request.auth?.uid;
+      const isAdmin = request.auth?.token.admin === true;
+      if (!userId) throw new HttpsError("unauthenticated", "Sign in first.");
+
+      const userRef = ref("users", userId);
+      await db.runTransaction(async (transaction) => {
+        const previous = await transaction.get(userRef);
+        const minute = Math.floor(Date.now() / 60000);
+        const isExpensive = [
+          "analyze",
+          "report",
+          "edit",
+          "claim",
+          "answer",
+        ].includes(action);
+        const calls =
+          previous.get("minute") === minute ? previous.get("calls") || 0 : 0;
+        const aiCalls =
+          previous.get("minute") === minute ? previous.get("ai") || 0 : 0;
         check(
-          calls < 90 && (!expensive || ai < 6),
+          calls < 90 && (!isExpensive || aiCalls < 6),
           "Too many requests. Try again in a minute.",
           "resource-exhausted",
         );
-        t.set(
-          user,
-          { calls: calls + 1, ai: ai + Number(expensive), minute },
+        transaction.set(
+          userRef,
+          { calls: calls + 1, ai: aiCalls + Number(isExpensive), minute },
           { merge: true },
         );
       });
-      if (a === "analyze") return inspect(await photo(d.image));
-      if (a === "report") {
-        const { image, ...data } = report.parse(d);
+
+      if (action === "analyze") return inspect(await photo(payload.image));
+
+      if (action === "report") {
+        const { image, ...data } = report.parse(payload);
         const bytes = image ? await photo(image) : null;
-        const id = hash(
+        const itemId = hash(
           JSON.stringify([
-            uid,
+            userId,
             data.type,
             data.name.trim().toLowerCase(),
             data.date,
             data.location,
           ]),
         );
-        const item = ref("items", id);
-        if ((await item.get()).exists) return { id };
-        if (bytes)
-          await file(id).save(bytes, {
+        const itemRef = ref("items", itemId);
+        if ((await itemRef.get()).exists) return { id: itemId };
+        if (bytes) {
+          await file(itemId).save(bytes, {
             contentType: "image/jpeg",
             preconditionOpts: { ifGenerationMatch: 0 },
           });
-        await db.runTransaction(async (t) => {
-          if ((await t.get(item)).exists) return;
-          t.create(item, {
+        }
+        await db.runTransaction(async (transaction) => {
+          if ((await transaction.get(itemRef)).exists) return;
+          transaction.create(itemRef, {
             ...data,
-            owner: uid,
+            owner: userId,
             status: "analyzing",
             hasImage: !!bytes,
             createdAt: Date.now(),
           });
-          t.create(ref("workflowJobs", id), {
+          transaction.create(ref("workflowJobs", itemId), {
             state: "queued",
             attempt: 0,
             due: Date.now(),
           });
-          t.create(db.collection("auditLogs").doc(), {
-            uid,
-            itemId: id,
+          transaction.create(db.collection("auditLogs").doc(), {
+            uid: userId,
+            itemId,
             action: "reported",
             createdAt: Date.now(),
           });
         });
-        return { id };
+        return { id: itemId };
       }
-      if (a === "dashboard") {
-        const mine = (
-          name: string,
-          key: string,
-          op: "==" | "array-contains" = "==",
+
+      if (action === "edit") {
+        const { id: itemId, ...updatedFields } = reportEdit.parse(payload);
+        const itemRef = ref("items", itemId);
+        await db.runTransaction(async (transaction) => {
+          const snap = await transaction.get(itemRef);
+          check(snap.exists && snap.get("owner") === userId);
+          check(
+            snap.get("status") !== "recovered" && !snap.get("reserved"),
+            "Recovered or reserved items cannot be edited",
+            "failed-precondition",
+          );
+          transaction.update(itemRef, {
+            ...updatedFields,
+            status: "analyzing",
+          });
+          transaction.delete(ref("vectors", itemId));
+          transaction.set(ref("workflowJobs", itemId), {
+            state: "queued",
+            attempt: 0,
+            due: Date.now(),
+          });
+          transaction.create(db.collection("auditLogs").doc(), {
+            uid: userId,
+            itemId,
+            action: "edited",
+            createdAt: Date.now(),
+          });
+        });
+        return { id: itemId };
+      }
+
+      if (action === "dashboard") {
+        const listOwned = (
+          collectionName: string,
+          field: string,
+          operator: "==" | "array-contains" = "==",
         ) =>
           list(
-            collection(name)
-              .where(key, op, uid)
+            collection(collectionName)
+              .where(field, operator, userId)
               .orderBy("createdAt", "desc")
               .limit(100),
           );
-        const [items, matches, claims, notifications] = await Promise.all([
-          mine("items", "owner"),
-          mine("matches", "users", "array-contains"),
-          mine("claims", "users", "array-contains"),
-          mine("notifications", "uid"),
+        const [items, matches, claimsList, notifications] = await Promise.all([
+          listOwned("items", "owner"),
+          listOwned("matches", "users", "array-contains"),
+          listOwned("claims", "users", "array-contains"),
+          listOwned("notifications", "uid"),
         ]);
-        return { items, matches, claims, notifications, admin };
+        return {
+          items,
+          matches,
+          claims: claimsList,
+          notifications,
+          admin: isAdmin,
+        };
       }
-      if (a === "admin") {
-        check(admin);
-        const by = (c: string, key: string, value: unknown) =>
-          count(collection(c).where(key, "==", value));
+
+      if (action === "admin") {
+        check(isAdmin);
+        const countWhere = (
+          collectionName: string,
+          field: string,
+          value: unknown,
+        ) => count(collection(collectionName).where(field, "==", value));
         const [
           lost,
           found,
@@ -122,17 +183,17 @@ export const api = onCall(
           disputed,
           flagged,
           failed,
-          ai,
+          aiMetric,
           logs,
         ] = await Promise.all([
-          by("items", "type", "lost"),
-          by("items", "type", "found"),
-          by("claims", "status", "recovered"),
+          countWhere("items", "type", "lost"),
+          countWhere("items", "type", "found"),
+          countWhere("claims", "status", "recovered"),
           count(collection("matches")),
-          by("claims", "status", "under review"),
-          by("claims", "status", "disputed"),
-          by("claims", "flagged", true),
-          by("workflowJobs", "state", "failed"),
+          countWhere("claims", "status", "under review"),
+          countWhere("claims", "status", "disputed"),
+          countWhere("claims", "flagged", true),
+          countWhere("workflowJobs", "state", "failed"),
           ref("metrics", "ai").get(),
           list(collection("auditLogs").orderBy("createdAt", "desc").limit(60)),
         ]);
@@ -145,38 +206,48 @@ export const api = onCall(
           disputed,
           flagged,
           failed,
-          aiRequests: ai.get("requests") || 0,
+          aiRequests: aiMetric.get("requests") || 0,
           logs,
         };
       }
-      if (a === "read") {
-        const n = ref("notifications", identifier.parse(d.id));
-        check((await n.get()).get("uid") === uid);
-        await n.update({ read: true });
+
+      if (action === "read") {
+        const notificationRef = ref(
+          "notifications",
+          identifier.parse(payload.id),
+        );
+        check((await notificationRef.get()).get("uid") === userId);
+        await notificationRef.update({ read: true });
         return { ok: true };
       }
-      if (a === "push") {
-        await user.set(
-          { token: z.string().min(20).max(4096).parse(d.token) },
+
+      if (action === "push") {
+        await userRef.set(
+          { token: z.string().min(20).max(4096).parse(payload.token) },
           { merge: true },
         );
         return { ok: true };
       }
-      const result = await claims(uid, d, admin);
-      if ("invalid" in result)
+
+      const result = await claims(userId, payload, isAdmin);
+      if ("invalid" in result) {
         throw new HttpsError(
           "failed-precondition",
           "Code invalid, expired or locked. Request a fresh code.",
         );
+      }
       return result;
-    } catch (e) {
-      if (e instanceof z.ZodError)
+    } catch (error) {
+      if (error instanceof z.ZodError) {
         throw new HttpsError(
           "invalid-argument",
           "Check your input: " +
-            e.issues.map((i) => i.path.join(".") + " " + i.message).join(", "),
+            error.issues
+              .map((issue) => issue.path.join(".") + " " + issue.message)
+              .join(", "),
         );
-      throw e;
+      }
+      throw error;
     }
   },
 );

@@ -1,31 +1,53 @@
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
-  ScanSearch,
-  Sun,
-  Moon,
-  Search,
-  PackagePlus,
-  Sparkles,
-  Camera,
-  BrainCircuit,
-  Handshake,
-  Menu,
-  X,
   ArrowRight,
+  BrainCircuit,
+  Camera,
+  Handshake,
   MapPin,
+  Menu,
+  Moon,
+  PackagePlus,
+  ScanSearch,
+  Search,
+  Sparkles,
+  Sun,
+  X,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import Account from "./Account";
-import { api, auth, getLocalItems } from "./client";
+import { api, auth } from "./client";
+import {
+  LOCAL_CHANGE_EVENT,
+  getLocalBrowseItems,
+  type ItemSummary,
+} from "./guestStore";
 import Report from "./Report";
 import "./style.css";
-const route = () => location.hash.slice(1) || "home";
-function go(p: string) {
-  location.hash = p;
+
+const currentRoute = () => location.hash.slice(1) || "home";
+
+function navigate(page: string) {
+  location.hash = page;
 }
-const steps = [
+
+const PAGE_TITLES: Record<string, string> = {
+  home: "ReClaim AI — Lost & Found",
+  how: "How it works — ReClaim AI",
+  browse: "Browse items — ReClaim AI",
+  lost: "Report a lost item — ReClaim AI",
+  found: "Report a found item — ReClaim AI",
+  dashboard: "Dashboard — ReClaim AI",
+  matches: "Matches — ReClaim AI",
+  claims: "Claims — ReClaim AI",
+  notifications: "Notifications — ReClaim AI",
+  profile: "Profile — ReClaim AI",
+  admin: "Admin — ReClaim AI",
+};
+
+const WORKFLOW_STEPS = [
   [
     Camera,
     "Report an item",
@@ -42,15 +64,17 @@ const steps = [
     "Confirm ownership privately and arrange a safe handover.",
   ],
 ] as const;
+
 function Home() {
   return (
     <>
-      <section className="hero wrap">
+      <section className="hero wrap" aria-labelledby="hero-heading">
         <div className="copy">
           <span className="badge">
-            <Sparkles size={15} /> AI-powered lost &amp; found
+            <Sparkles size={15} aria-hidden="true" /> AI-powered lost &amp;
+            found
           </span>
-          <h1>
+          <h1 id="hero-heading">
             Lost something?
             <br />
             <span>Let AI find it.</span>
@@ -60,113 +84,168 @@ function Home() {
             description, and location matching.
           </p>
           <div className="actions">
-            <button className="btn primary" onClick={() => go("lost")}>
-              <Search />I lost something
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate("lost")}
+            >
+              <Search aria-hidden="true" />I lost something
             </button>
-            <button className="btn" onClick={() => go("found")}>
-              <PackagePlus />I found something
+            <button
+              type="button"
+              className="btn"
+              onClick={() => navigate("found")}
+            >
+              <PackagePlus aria-hidden="true" />I found something
             </button>
           </div>
         </div>
         <img
           className="art"
           src={`${import.meta.env.BASE_URL}hero.webp`}
-          alt="Purple backpack surrounded by keys, earbuds and a location pin"
+          alt="Purple backpack surrounded by keys, earbuds, and a location pin"
         />
       </section>
-      <section id="how">
+
+      <section id="how" aria-labelledby="how-heading">
         <div className="wrap">
-          <h2>How it works</h2>
+          <h2 id="how-heading">How it works</h2>
           <div className="steps">
-            {steps.map(([Icon, title, detail], i) => (
+            {WORKFLOW_STEPS.map(([Icon, title, detail], index) => (
               <article key={title}>
                 <div>
                   <b>
-                    <Icon size={26} />
+                    <Icon size={26} aria-hidden="true" />
                   </b>
-                  <span>0{i + 1}</span>
+                  <span aria-hidden="true">0{index + 1}</span>
                 </div>
                 <h3>{title}</h3>
                 <p>{detail}</p>
               </article>
             ))}
           </div>
-          <button className="more" onClick={() => go("browse")}>
-            Browse items <ArrowRight size={18} />
+          <button
+            type="button"
+            className="more"
+            onClick={() => navigate("browse")}
+          >
+            Browse items <ArrowRight size={18} aria-hidden="true" />
           </button>
         </div>
       </section>
     </>
   );
 }
+
 function Browse() {
-  const [rows, set] = useState<any[]>([]),
-    [msg, M] = useState("Loading reports…"),
-    [q, Q] = useState(""),
-    [type, T] = useState("");
+  const [items, setItems] = useState<ItemSummary[]>([]);
+  const [statusMessage, setStatusMessage] = useState("Loading reports…");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedType, setSelectedType] = useState("");
+
   useEffect(() => {
     if (!auth) {
-      set(getLocalItems());
-      M("");
-      return;
+      const loadLocal = () => {
+        setItems(getLocalBrowseItems());
+        setStatusMessage("");
+      };
+      loadLocal();
+      window.addEventListener(LOCAL_CHANGE_EVENT, loadLocal);
+      window.addEventListener("storage", loadLocal);
+      return () => {
+        window.removeEventListener(LOCAL_CHANGE_EVENT, loadLocal);
+        window.removeEventListener("storage", loadLocal);
+      };
     }
-    api({ action: "browse" })
-      .then((r) => {
-        set(r);
-        M("");
+
+    api<ItemSummary[]>({ action: "browse" })
+      .then((rows) => {
+        setItems(rows);
+        setStatusMessage("");
       })
-      .catch((e) => M(e.message));
+      .catch((error: Error) => setStatusMessage(error.message));
   }, []);
-  const filtered = rows.filter(
-    (r) =>
-      (!type || type === r.type) &&
-      [r.name, r.category, r.location, r.description, r.brand, r.color]
+
+  const filtered = items.filter(
+    (item) =>
+      (!selectedType || selectedType === item.type) &&
+      [
+        item.name,
+        item.category,
+        item.location,
+        item.description,
+        item.brand,
+        item.color,
+      ]
         .join(" ")
         .toLowerCase()
-        .includes(q.toLowerCase()),
+        .includes(searchQuery.toLowerCase()),
   );
+
   return (
-    <section className="page wrap">
-      <h1>Browse items</h1>
+    <section className="page wrap" aria-labelledby="browse-heading">
+      <h1 id="browse-heading">Browse items</h1>
       <div className="actions">
+        <label htmlFor="browse-search" className="sr-only">
+          Search items or places
+        </label>
         <input
+          id="browse-search"
           placeholder="Search items or places"
-          aria-label="Search items or places"
-          value={q}
-          onChange={(e) => Q(e.target.value)}
+          value={searchQuery}
+          onChange={(event) => setSearchQuery(event.target.value)}
         />
-        <select aria-label="Report type" onChange={(e) => T(e.target.value)}>
+        <label htmlFor="browse-type" className="sr-only">
+          Report type
+        </label>
+        <select
+          id="browse-type"
+          value={selectedType}
+          onChange={(event) => setSelectedType(event.target.value)}
+        >
           <option value="">All reports</option>
           <option value="lost">Lost</option>
           <option value="found">Found</option>
         </select>
       </div>
+
       {!filtered.length && (
-        <p role="status">
-          {msg || "No reports yet. Submit a lost or found report to see it here."}
+        <p role="status" aria-live="polite">
+          {statusMessage ||
+            "No reports yet. Submit a lost or found report to see it here."}
         </p>
       )}
+
       <div className="steps">
-        {filtered.map((r) => (
-          <article key={r.id}>
+        {filtered.map((item) => (
+          <article key={item.id}>
             <strong>
-              {r.type} · {new Date(r.date).toLocaleDateString()}
+              {item.type} · {new Date(item.date).toLocaleDateString()}
             </strong>
-            <h3>{r.name}</h3>
-            <p>{[r.color, r.brand, r.model].filter(Boolean).join(" · ")}</p>
+            <h2>{item.name}</h2>
+            {[item.color, item.brand, item.model].filter(Boolean).length >
+              0 && (
+              <p>
+                {[item.color, item.brand, item.model]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
             <a
               href={
-                "https://maps.google.com/?q=" + encodeURIComponent(r.location)
+                "https://www.google.com/maps/search/?api=1&query=" +
+                encodeURIComponent(item.location)
               }
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
             >
-              <MapPin size={15} />
-              {r.location}
+              <MapPin size={15} aria-hidden="true" />
+              {item.location}
             </a>
             <button
+              type="button"
               className="btn"
-              onClick={() => go(r.type === "lost" ? "found" : "lost")}
+              onClick={() => navigate(item.type === "lost" ? "found" : "lost")}
             >
               Report a possible match
             </button>
@@ -176,94 +255,141 @@ function Browse() {
     </section>
   );
 }
-function App() {
-  const [page, P] = useState(route),
-    [user, U] = useState<User | null>(null),
-    [light, L] = useState(localStorage.theme === "light"),
-    [open, O] = useState(false);
+
+/** Top-level application shell with accessible landmarks, theme persistence, and hash routing. */
+export function App() {
+  const [page, setPage] = useState(currentRoute);
+  const [user, setUser] = useState<User | null>(null);
+  const [light, setLight] = useState(localStorage.theme === "light");
+  const [menuOpen, setMenuOpen] = useState(false);
+
   useEffect(() => {
-    const change = () => {
-      P(route());
-      O(false);
+    const syncRoute = () => {
+      const next = currentRoute();
+      setPage(next);
+      setMenuOpen(false);
+      document.title = PAGE_TITLES[next] || "ReClaim AI — Lost & Found";
       requestAnimationFrame(() =>
-        route() === "how"
+        next === "how"
           ? document.getElementById("how")?.scrollIntoView()
-          : scrollTo(0, 0),
+          : window.scrollTo(0, 0),
       );
     };
-    window.onhashchange = change;
-    change();
-    if (auth) return onAuthStateChanged(auth, (u) => U(u));
+    window.addEventListener("hashchange", syncRoute);
+    syncRoute();
+    const unsubscribe = auth
+      ? onAuthStateChanged(auth, (signedInUser) => setUser(signedInUser))
+      : undefined;
+    return () => {
+      window.removeEventListener("hashchange", syncRoute);
+      unsubscribe?.();
+    };
   }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle("light", light);
     localStorage.theme = light ? "light" : "dark";
   }, [light]);
+
+  const accountPage =
+    ["login", "signup"].includes(page) || (!user && page === "profile")
+      ? "dashboard"
+      : page;
+
   return (
     <>
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
       <header>
         <div className="wrap bar">
           <a href="#home" className="logo">
-            <ScanSearch size={35} strokeWidth={2.4} />
+            <ScanSearch size={35} strokeWidth={2.4} aria-hidden="true" />
             ReClaim <span>AI</span>
           </a>
-          <nav className={open ? "show" : ""}>
+          <nav
+            id="primary-navigation"
+            aria-label="Primary"
+            className={menuOpen ? "show" : ""}
+          >
             {Object.entries({
               home: "Home",
               browse: "Browse items",
               how: "How it works",
-            }).map(([k, v]) => (
+            }).map(([routeKey, label]) => (
               <a
-                href={"#" + k}
-                key={k}
-                className={page === k ? "active" : ""}
-                onClick={() => O(false)}
+                href={"#" + routeKey}
+                key={routeKey}
+                aria-current={page === routeKey ? "page" : undefined}
+                className={page === routeKey ? "active" : ""}
+                onClick={() => setMenuOpen(false)}
               >
-                {v}
+                {label}
               </a>
             ))}
           </nav>
           <div className="right">
             <button
+              type="button"
               className="theme"
-              aria-label="Toggle theme"
-              onClick={() => L(!light)}
+              aria-pressed={light}
+              aria-label={
+                light ? "Switch to dark theme" : "Switch to light theme"
+              }
+              onClick={() => setLight(!light)}
             >
-              {light ? <Moon /> : <Sun />}
+              {light ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
             </button>
             <a className="btn primary" href="#dashboard">
               Dashboard
             </a>
             <button
+              type="button"
               className="mobile"
-              aria-label="Menu"
-              onClick={() => O(!open)}
+              aria-label={menuOpen ? "Close menu" : "Open menu"}
+              aria-expanded={menuOpen}
+              aria-controls="primary-navigation"
+              onClick={() => setMenuOpen(!menuOpen)}
             >
-              {open ? <X /> : <Menu />}
+              {menuOpen ? (
+                <X aria-hidden="true" />
+              ) : (
+                <Menu aria-hidden="true" />
+              )}
             </button>
           </div>
         </div>
       </header>
-      <main>
+
+      <main id="main-content" tabIndex={-1}>
         {["home", "how"].includes(page) ? (
           <Home />
         ) : page === "browse" ? (
           <Browse />
-        ) : ["lost", "found"].includes(page) ? (
-          <Report key={page} type={page} user={user} go={go} />
+        ) : page === "lost" || page === "found" ? (
+          <Report key={page} type={page} user={user} go={navigate} />
         ) : (
-          <Account
-            page={
-              ["login", "signup"].includes(page) || (!user && page === "profile")
-                ? "dashboard"
-                : page
-            }
-            go={go}
-            user={user}
-          />
+          <Account page={accountPage} go={navigate} user={user} />
         )}
       </main>
+
+      <footer className="footer">
+        <div className="wrap footer-bar">
+          <p>ReClaim AI · Privacy-first lost and found recovery</p>
+          <div className="footer-links">
+            <a href="#home">Home</a>
+            <a href="#browse">Browse items</a>
+            <a href="#lost">Report lost</a>
+            <a href="#found">Report found</a>
+            <a href="#dashboard">Dashboard</a>
+          </div>
+        </div>
+      </footer>
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+
+const rootElement = document.getElementById("root");
+if (rootElement) {
+  createRoot(rootElement).render(<App />);
+}

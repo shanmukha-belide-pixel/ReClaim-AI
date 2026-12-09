@@ -1,7 +1,24 @@
 import { z } from "zod";
 import { createHash, timingSafeEqual } from "node:crypto";
-export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** Computes a SHA-256 hex digest for deterministic IDs and verification codes. */
+export const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+
 export const short = z.string().trim().min(1).max(120);
+
+export const sensitiveTokenPattern =
+  /(password|passcode|\bpin\b|unlock code|social security|credit card|bank account)/i;
+
+/** Redacts personal identifiers, URLs, emails, phone numbers, and serial codes from public text. */
+export function redactIdentifiers(value: string): string {
+  return value
+    .replace(/https?:\/\/\S+|www\.\S+/gi, "[hidden]")
+    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, "[hidden]")
+    .replace(/(?:\+?\d[\d\s().-]{6,}\d)/g, "[hidden]")
+    .replace(/\b[a-zA-Z0-9-]*[0-9][a-zA-Z0-9-]{4,}\b/g, "[hidden]");
+}
+
 export const attributes = z
   .object({
     category: short,
@@ -11,6 +28,7 @@ export const attributes = z
     description: z.string().max(1500),
   })
   .strict();
+
 export const report = attributes
   .extend({
     brand: attributes.shape.brand.default(""),
@@ -26,15 +44,40 @@ export const report = attributes
     date: z
       .string()
       .refine(
-        (s) =>
-          Number.isFinite(Date.parse(s)) &&
-          Date.parse(s) <= Date.now() + 300000,
+        (rawDate) =>
+          Number.isFinite(Date.parse(rawDate)) &&
+          Date.parse(rawDate) <= Date.now() + 300000,
       ),
     evidence: z.string().trim().min(1).max(1500),
     image: z.string().max(2900000).nullish(),
   })
   .strip();
+
 export type Report = z.infer<typeof report>;
+
+export const reportEdit = z
+  .object({
+    id: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    name: short,
+    category: short,
+    brand: z.string().max(100).default(""),
+    model: z.string().max(100).default(""),
+    color: z.string().max(100).default(""),
+    description: z.string().trim().min(1).max(1500),
+    location: z.string().trim().min(1).max(300),
+    lat: z.number().min(-90).max(90).nullish(),
+    lng: z.number().min(-180).max(180).nullish(),
+    date: z
+      .string()
+      .refine(
+        (rawDate) =>
+          Number.isFinite(Date.parse(rawDate)) &&
+          Date.parse(rawDate) <= Date.now() + 300000,
+      ),
+    evidence: z.string().trim().min(1).max(1500),
+  })
+  .strip();
+
 export const questions = z
   .object({
     questions: z
@@ -44,87 +87,115 @@ export const questions = z
           .trim()
           .min(6)
           .max(240)
-          .refine(
-            (s) =>
-              !/(password|passcode|\bpin\b|unlock code|social security|credit card|bank account)/i.test(
-                s,
-              ),
-          ),
+          .refine((questionText) => !sensitiveTokenPattern.test(questionText)),
       )
       .min(3)
       .max(5),
   })
   .strict();
+
 export const verdict = z
   .object({
     assessment: z.enum(["consistent", "inconclusive", "inconsistent"]),
   })
   .strict();
-export function similarity(a: number[], b: number[]) {
-  const dot = (x: number[], y: number[]) =>
-    x.reduce((v, n, i) => v + n * y[i], 0);
-  return Math.max(
-    0,
-    Math.min(1, dot(a, b) / (Math.sqrt(dot(a, a) * dot(b, b)) || 1)),
-  );
+
+/** Computes clamped cosine similarity between two embedding vectors. */
+export function similarity(vectorA: number[], vectorB: number[]) {
+  const dot = (left: number[], right: number[]) =>
+    left.reduce((acc, value, index) => acc + value * right[index], 0);
+  const denom = Math.sqrt(dot(vectorA, vectorA) * dot(vectorB, vectorB)) || 1;
+  return Math.max(0, Math.min(1, dot(vectorA, vectorB) / denom));
 }
+
 export const weights = { visual: 35, text: 30, geo: 15, time: 10, attrs: 10 };
-export function rank(a: Report, b: Report, text: number, visual?: number) {
-  let total = 0,
-    used = 0;
+
+/** Scores how strongly a lost report and found report match across visual, text, geo, time, and attribute signals. */
+export function rank(
+  itemA: Report,
+  itemB: Report,
+  textScore: number,
+  visualScore?: number,
+) {
+  let weightedTotal = 0;
+  let usedWeight = 0;
   const reasons: string[] = [];
-  function add(w: number, v: number, label: string) {
-    used += w;
-    total += w * Math.max(0, Math.min(1, v));
-    if (v >= 0.7 && label) reasons.push(label);
+
+  function addSignal(weight: number, score: number, label: string) {
+    usedWeight += weight;
+    const clamped = Math.max(0, Math.min(1, score));
+    weightedTotal += weight * clamped;
+    if (score >= 0.7 && label) reasons.push(label);
   }
-  if (visual !== undefined) add(weights.visual, visual, "Similar appearance");
-  add(weights.text, text, "Similar descriptions");
-  if (a.lat != null && a.lng != null && b.lat != null && b.lng != null) {
-    const r = Math.PI / 180,
-      d =
-        Math.sin(((a.lat - b.lat) * r) / 2) ** 2 +
-        Math.cos(a.lat * r) *
-          Math.cos(b.lat * r) *
-          Math.sin(((a.lng - b.lng) * r) / 2) ** 2;
-    const km = 12742 * Math.asin(Math.sqrt(Math.min(1, d)));
-    add(weights.geo, Math.exp(-km / 12), "Nearby locations");
+
+  if (visualScore !== undefined) {
+    addSignal(weights.visual, visualScore, "Similar appearance");
+  }
+  addSignal(weights.text, textScore, "Similar descriptions");
+
+  if (
+    itemA.lat != null &&
+    itemA.lng != null &&
+    itemB.lat != null &&
+    itemB.lng != null
+  ) {
+    const radians = Math.PI / 180;
+    const haversine =
+      Math.sin(((itemA.lat - itemB.lat) * radians) / 2) ** 2 +
+      Math.cos(itemA.lat * radians) *
+        Math.cos(itemB.lat * radians) *
+        Math.sin(((itemA.lng - itemB.lng) * radians) / 2) ** 2;
+    const distanceKm = 12742 * Math.asin(Math.sqrt(Math.min(1, haversine)));
+    addSignal(weights.geo, Math.exp(-distanceKm / 12), "Nearby locations");
   } else if (
-    a.location &&
-    b.location &&
-    a.location.toLowerCase() === b.location.toLowerCase()
-  )
-    add(weights.geo, 1, "Same reported area");
-  const hours = (Date.parse(b.date) - Date.parse(a.date)) / 3600000;
-  add(
+    itemA.location &&
+    itemB.location &&
+    itemA.location.toLowerCase() === itemB.location.toLowerCase()
+  ) {
+    addSignal(weights.geo, 1, "Same reported area");
+  }
+
+  const hoursApart =
+    (Date.parse(itemB.date) - Date.parse(itemA.date)) / 3600000;
+  addSignal(
     weights.time,
-    hours < -12 ? 0 : Math.exp(-Math.abs(hours) / 168),
+    hoursApart < -12 ? 0 : Math.exp(-Math.abs(hoursApart) / 168),
     "Compatible dates",
   );
-  const keys = (["category", "brand", "color", "model"] as const).filter(
-    (k) => a[k] && b[k],
-  );
-  for (const k of keys)
-    add(
-      weights.attrs / keys.length,
-      Number(a[k].toLowerCase() === b[k].toLowerCase()),
-      "Matching " + k,
+
+  const presentAttrs = (
+    ["category", "brand", "color", "model"] as const
+  ).filter((attrKey) => itemA[attrKey] && itemB[attrKey]);
+  for (const attrKey of presentAttrs) {
+    addSignal(
+      weights.attrs / presentAttrs.length,
+      Number(itemA[attrKey].toLowerCase() === itemB[attrKey].toLowerCase()),
+      "Matching " + attrKey,
     );
-  const score = Math.round((100 * total) / used);
+  }
+
+  const score = Math.round((100 * weightedTotal) / usedWeight);
   return {
     score,
     reasons,
     confidence: score >= 85 ? "high" : score >= 65 ? "potential" : "low",
   };
 }
+
+/** Validates a 6-digit recovery code using constant-time digest comparison and attempt/expiry guards. */
 export function validCode(
-  c: { expires: number; digest: string; attempts: number; status: string },
+  session: {
+    expires: number;
+    digest: string;
+    attempts: number;
+    status: string;
+  },
   code: string,
 ) {
   return (
-    c.status === "handover scheduled" &&
-    c.attempts < 5 &&
-    c.expires > Date.now() &&
-    timingSafeEqual(Buffer.from(c.digest), Buffer.from(hash(code)))
+    session.status === "handover scheduled" &&
+    session.attempts < 5 &&
+    session.expires > Date.now() &&
+    timingSafeEqual(Buffer.from(session.digest), Buffer.from(hash(code)))
   );
 }
