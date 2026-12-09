@@ -1,0 +1,179 @@
+.rc-account {
+  width: min(1040px, 90%);
+  margin: clamp(30px, 6vw, 84px) auto 100px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.rc-account h1,
+.rc-account h2,
+.rc-account h3 {
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: -0.04em;
+  margin: 12px 0;
+  text-align: left;
+}
+.rc-account h1 {
+  font-size: clamp(28px, 4vw, 42px);
+}
+.rc-account h2 {
+  font-size: 24px;
+}
+.rc-account h3 {
+  font-size: 20px;
+}
+.rc-account p {
+  margin: 10px 0 18px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.7;
+}
+.rc-account .btn {
+  width: fit-content;
+  min-height: 44px;
+  font-size: 14px;
+  padding: 11px 18px;
+  justify-content: center;
+}
+.rc-account fieldset,
+.rc-account form {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+  margin: 14px 0;
+}
+.rc-account label {
+  display: grid;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 650;
+  max-width: 580px;
+}
+.rc-account input {
+  min-width: 0;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 10px;
+  font-weight: 500;
+}
+.rc-account :disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.rc-account :focus-visible {
+  outline: 3px solid var(--purple);
+  outline-offset: 3px;
+}
+.rc-card {
+  border-radius: 20px;
+  padding: clamp(18px, 3vw, 32px);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.rc-login {
+  max-width: 460px;
+}
+.rc-login .rc-card {
+  box-shadow: 0 12px 110px #7239e31a;
+}
+.rc-login .rc-card > svg,
+.rc-card > svg,
+.rc-link,
+.rc-status {
+  color: var(--purple);
+}
+.rc-login h1 {
+  font-size: 32px;
+}
+.rc-login .btn {
+  width: 100%;
+}
+.rc-login .rc-info {
+  border-left: 3px solid var(--purple);
+  padding-left: 12px;
+  font-size: 14px;
+}
+.rc-or {
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.rc-link {
+  display: block;
+  width: fit-content;
+  padding: 4px 0;
+  font-size: 14px;
+  font-weight: 700;
+  text-align: left;
+}
+.rc-link:hover {
+  text-decoration: underline;
+}
+.rc-nav,
+.rc-actions,
+.rc-between,
+.rc-nav button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rc-between {
+  justify-content: space-between;
+}
+.rc-nav {
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--line);
+}
+.rc-nav button {
+  padding: 10px 13px;
+  color: var(--muted);
+  font-weight: 650;
+  font-size: 14px;
+  border-radius: 10px;
+}
+.rc-nav button[aria-current],
+.rc-nav button:hover {
+  background: var(--panel);
+  color: var(--purple);
+}
+.rc-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
+  gap: 14px;
+}
+.rc-stats dd {
+  font-size: 32px;
+  color: var(--purple);
+  font-weight: 800;
+}
+.rc-stats dt {
+  font-size: 14px;
+  color: var(--muted);
+}
+.rc-chat {
+  margin-block: 16px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+@media (max-width: 580px) {
+  .rc-nav {
+    gap: 4px;
+  }
+  .rc-nav button {
+    padding: 9px 6px;
+    font-size: 13px;
+  }
+  .rc-stats {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+}
