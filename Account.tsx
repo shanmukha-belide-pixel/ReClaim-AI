@@ -1,27 +1,22 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { signOut, updateProfile, type User } from "firebase/auth";
 import {
-  createUserWithEmailAndPassword,
-  GoogleAuthProvider,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from "firebase/auth";
-import {
-  ArrowRight,
   Bell,
   CircleUserRound,
   ClipboardList,
   Handshake,
   LayoutDashboard,
-  LockKeyhole,
   RefreshCw,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { api, auth, enablePush, setupMessage } from "./client";
+import {
+  api,
+  auth,
+  enablePush,
+  getLocalDashboard,
+  markLocalAlertRead,
+} from "./client";
 import "./account.css";
 
 type Props = { go: (page: string) => void; user: User | null; page: string };
@@ -92,134 +87,6 @@ function failure(e: unknown) {
   if (code === "auth/popup-closed-by-user")
     return "Google sign-in was cancelled.";
   return e instanceof Error ? e.message : "Unable to finish. Please try again.";
-}
-function Login({ go, page }: Props) {
-  const [reset, setReset] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
-  const signup = page === "signup";
-  async function submit(form?: FormData) {
-    if (!auth) {
-      setNotice(setupMessage);
-      return;
-    }
-    setNotice("");
-    setBusy(true);
-    try {
-      if (!form) await signInWithPopup(auth, new GoogleAuthProvider());
-      else {
-        const email = String(form.get("email")).trim(),
-          password = String(form.get("password"));
-        if (reset) {
-          await sendPasswordResetEmail(auth, email);
-          setNotice("If an account exists, check your inbox for a reset link.");
-          return;
-        }
-        if (signup) await createUserWithEmailAndPassword(auth, email, password);
-        else await signInWithEmailAndPassword(auth, email, password);
-      }
-    } catch (e) {
-      setNotice(failure(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <section className="rc-account rc-login">
-      <div className="rc-card">
-        <LockKeyhole size={28} />
-        <h1>
-          {reset
-            ? "Reset password"
-            : signup
-              ? "Create an account"
-              : "Welcome back"}
-        </h1>
-        <p>
-          {reset
-            ? "Enter your account email to get a reset link."
-            : signup
-              ? "Keep track of reports, matches and handovers."
-              : "Sign in to manage your reports and matches."}
-        </p>
-        {!auth && <p className="rc-info">{setupMessage}</p>}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submit(new FormData(e.currentTarget));
-          }}
-        >
-          <fieldset disabled={!auth || busy}>
-            {!reset && (
-              <>
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => void submit()}
-                >
-                  Continue with Google
-                </button>
-                <div className="rc-or">or use email</div>
-              </>
-            )}
-            <label>
-              Email address
-              <input type="email" required autoComplete="email" name="email" />
-            </label>
-            {!reset && (
-              <label>
-                Password
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  name="password"
-                  autoComplete={signup ? "new-password" : "current-password"}
-                />
-              </label>
-            )}
-            {!signup && !reset && (
-              <button
-                type="button"
-                className="rc-link"
-                onClick={() => {
-                  setReset(true);
-                  setNotice("");
-                }}
-              >
-                Forgot password?
-              </button>
-            )}
-            <button className="btn primary">
-              {busy
-                ? "Please wait…"
-                : reset
-                  ? "Send reset link"
-                  : signup
-                    ? "Create account"
-                    : "Sign in"}{" "}
-              <ArrowRight size={17} />
-            </button>
-          </fieldset>
-        </form>
-        <span role="status">{notice}</span>
-        <button
-          className="rc-link"
-          onClick={() => {
-            setReset(false);
-            setNotice("");
-            go(reset || signup ? "login" : "signup");
-          }}
-        >
-          {reset
-            ? "Back to sign in"
-            : signup
-              ? "Already registered? Sign in"
-              : "New here? Create an account"}
-        </button>
-      </div>
-    </section>
-  );
 }
 
 function Conversation({ id, uid }: { id: string; uid: string }) {
@@ -313,7 +180,10 @@ export default function Account(props: Props) {
   const [code, setCode] = useState<{ id: string; value: string }>();
   const [chat, setChat] = useState("");
   async function refresh() {
-    if (!user) return;
+    if (!auth || !user) {
+      setData(getLocalDashboard());
+      return;
+    }
     const next: Dashboard = await api({ action: "dashboard" });
     if (auth?.currentUser?.uid !== user.uid) return;
     setData(next);
@@ -339,13 +209,17 @@ export default function Account(props: Props) {
     setChat("");
     void run(refresh);
   }, [page, user?.uid]);
-  if (!user) return <Login {...props} />;
   function act(
     action: string,
     payload: Record<string, unknown>,
     success: string,
   ) {
     void run(async () => {
+      if (!auth || !user) {
+        if (action === "read") markLocalAlertRead(String(payload.id));
+        await refresh();
+        return;
+      }
       const result = await api({ action, ...payload });
       if (action === "code")
         setCode({ id: String(payload.claimId), value: result.code });
@@ -356,6 +230,7 @@ export default function Account(props: Props) {
       await refresh();
     }, success);
   }
+  const uid = user?.uid || "guest";
   const unread = data?.notifications.filter((n) => !n.read).length || 0;
   const navigation = [
     ["dashboard", "Overview", LayoutDashboard],
@@ -366,7 +241,7 @@ export default function Account(props: Props) {
       "Notifications" + (unread ? " (" + unread + ")" : ""),
       Bell,
     ],
-    ["profile", "Profile", CircleUserRound],
+    ...(user ? ([["profile", "Profile", CircleUserRound]] as const) : []),
     ...(data?.admin ? [["admin", "Admin", ShieldCheck] as const] : []),
   ] as const;
   return (
@@ -396,7 +271,7 @@ export default function Account(props: Props) {
       <div role="status" className="rc-status">
         {busy ? "Working…" : notice}
       </div>
-      {page === "profile" && (
+      {page === "profile" && user && (
         <div className="rc-card">
           <h2>{user.displayName || "Your profile"}</h2>
           <p>{user.email}</p>
@@ -506,7 +381,7 @@ export default function Account(props: Props) {
               {[...data.matches]
                 .sort((a, b) => b.score - a.score)
                 .map((m) => {
-                  const mine = m.claimant === user.uid,
+                  const mine = m.claimant === uid,
                     item = mine ? m.found : m.lost,
                     existing = data.claims.find((c) => c.matchId === m.id);
                   return (
@@ -537,14 +412,19 @@ export default function Account(props: Props) {
                           View claim
                         </button>
                       ) : (
-                        mine && (
+                        mine &&
+                        (user ? (
                           <button
                             className="btn primary"
                             onClick={() => act("claim", { matchId: m.id }, "")}
                           >
                             Verify ownership
                           </button>
-                        )
+                        ) : (
+                          <span>
+                            Potential match found between your local reports.
+                          </span>
+                        ))
                       )}
                     </article>
                   );
@@ -562,8 +442,8 @@ export default function Account(props: Props) {
                 </div>
               )}
               {data.claims.map((c) => {
-                const mine = c.claimant === user.uid,
-                  finder = c.finder === user.uid;
+                const mine = c.claimant === uid,
+                  finder = c.finder === uid;
                 const claimId = c.id;
                 return (
                   <article key={claimId} className="rc-card">
@@ -649,7 +529,7 @@ export default function Account(props: Props) {
                             : "Open private messages"}
                         </button>
                         {chat === claimId && (
-                          <Conversation uid={user.uid} id={claimId} />
+                          <Conversation uid={uid} id={claimId} />
                         )}
                         {c.status === "approved" ? (
                           <form
@@ -741,14 +621,16 @@ export default function Account(props: Props) {
           )}
           {page === "notifications" && (
             <>
-              <button
-                className="btn"
-                onClick={() =>
-                  void run(enablePush, "Push notifications enabled.")
-                }
-              >
-                Enable push notifications
-              </button>
+              {user && (
+                <button
+                  className="btn"
+                  onClick={() =>
+                    void run(enablePush, "Push notifications enabled.")
+                  }
+                >
+                  Enable push notifications
+                </button>
+              )}
               {!data.notifications.length && <p>No alerts yet.</p>}
               {data.notifications.map((n) => (
                 <article key={n.id} className="rc-card">

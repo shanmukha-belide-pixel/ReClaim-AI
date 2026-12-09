@@ -54,3 +54,153 @@ export async function enablePush() {
   });
   await api({ action: "push", token });
 }
+
+export type LocalItem = {
+  id: string;
+  createdAt: number;
+  type: string;
+  name: string;
+  category: string;
+  brand: string;
+  model: string;
+  color: string;
+  date: string;
+  description: string;
+  location: string;
+  status: string;
+};
+
+const ITEMS_KEY = "reclaim-local-items";
+const ALERTS_KEY = "reclaim-local-alerts";
+
+function readStore<T>(key: string): T[] {
+  try {
+    return JSON.parse(localStorage.getItem(key) || "[]") as T[];
+  } catch {
+    return [];
+  }
+}
+
+function writeStore<T>(key: string, value: T[]) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+export function getLocalItems(): LocalItem[] {
+  return readStore<LocalItem>(ITEMS_KEY);
+}
+
+export function addLocalItem(
+  input: Omit<LocalItem, "id" | "createdAt" | "status">,
+): LocalItem {
+  const items = getLocalItems();
+  const item: LocalItem = {
+    ...input,
+    id: crypto.randomUUID?.() || String(Date.now()),
+    createdAt: Date.now(),
+    status: "open",
+  };
+  writeStore(ITEMS_KEY, [item, ...items]);
+  const alerts = readStore<{
+    id: string;
+    createdAt: number;
+    text: string;
+    read: boolean;
+  }>(ALERTS_KEY);
+  writeStore(ALERTS_KEY, [
+    {
+      id: "alert-" + item.id,
+      createdAt: item.createdAt,
+      text: `${item.type === "lost" ? "Lost" : "Found"} report saved: ${item.name}`,
+      read: false,
+    },
+    ...alerts,
+  ]);
+  return item;
+}
+
+export function markLocalAlertRead(id: string) {
+  const alerts = readStore<{
+    id: string;
+    createdAt: number;
+    text: string;
+    read: boolean;
+  }>(ALERTS_KEY);
+  writeStore(
+    ALERTS_KEY,
+    alerts.map((a) => (a.id === id ? { ...a, read: true } : a)),
+  );
+}
+
+function tokens(item: LocalItem) {
+  return new Set(
+    [item.name, item.category, item.brand, item.model, item.color, item.location]
+      .join(" ")
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length > 1),
+  );
+}
+
+export function getLocalDashboard() {
+  const items = getLocalItems();
+  const lostItems = items.filter((i) => i.type === "lost");
+  const foundItems = items.filter((i) => i.type === "found");
+  const matches: Array<{
+    id: string;
+    createdAt: number;
+    claimant: string;
+    lostId: string;
+    foundId: string;
+    score: number;
+    reasons: string[];
+    lost: LocalItem;
+    found: LocalItem;
+  }> = [];
+
+  for (const lost of lostItems) {
+    const lt = tokens(lost);
+    for (const found of foundItems) {
+      const reasons: string[] = [];
+      let score = 0;
+      if (
+        lost.category.trim().toLowerCase() ===
+        found.category.trim().toLowerCase()
+      ) {
+        score += 45;
+        reasons.push("Matching category");
+      }
+      const ft = tokens(found);
+      const shared = [...lt].filter((w) => ft.has(w));
+      if (shared.length) {
+        score += Math.min(45, shared.length * 15);
+        reasons.push("Shared details (" + shared.slice(0, 3).join(", ") + ")");
+      }
+      if (score >= 45) {
+        matches.push({
+          id: `${lost.id}_${found.id}`,
+          createdAt: Math.max(lost.createdAt, found.createdAt),
+          claimant: "guest",
+          lostId: lost.id,
+          foundId: found.id,
+          score: Math.min(98, score),
+          reasons,
+          lost,
+          found,
+        });
+      }
+    }
+  }
+
+  return {
+    items,
+    matches,
+    claims: [],
+    notifications: readStore<{
+      id: string;
+      createdAt: number;
+      text: string;
+      read: boolean;
+    }>(ALERTS_KEY),
+    admin: false,
+  };
+}

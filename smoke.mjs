@@ -26,8 +26,8 @@ try {
       await p.getByText("Clear draft").click();
       await p.locator("a.logo").click();
     }
-    await p.getByRole("link", { name: "Get started" }).click();
-    await p.locator("input[type=email]").waitFor();
+    await p.getByRole("link", { name: "Dashboard" }).click();
+    await p.getByRole("heading", { name: "Overview" }).waitFor();
     await p.close();
     console.log(width, "passed");
   }

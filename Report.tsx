@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import type { User } from "firebase/auth";
-import { api, auth, setupMessage } from "./client";
+import { addLocalItem, api, auth } from "./client";
 import { MapPin, Sparkles } from "lucide-react";
 const key = import.meta.env.VITE_MAPS_API_KEY;
 let maps: Promise<void>;
@@ -73,14 +73,26 @@ export default function Report({
     B(true);
     M("");
     try {
-      if (!user) {
-        save();
-        if (!auth) {
-          M(setupMessage + " Your draft stays in this tab.");
+      if (!auth || !user) {
+        if (analyze) {
+          M(
+            "Photo attached locally. Fill in the item details below and submit your report.",
+          );
           return;
         }
-        sessionStorage.next = type;
-        go("login");
+        addLocalItem({
+          type,
+          name: d.name || "",
+          category: d.category || "",
+          brand: d.brand || "",
+          model: d.model || "",
+          color: d.color || "",
+          date: d.date ? new Date(d.date).toISOString() : new Date().toISOString(),
+          description: d.description || "",
+          location: d.location || "",
+        });
+        sessionStorage.removeItem(id);
+        go("dashboard");
         return;
       }
       if (analyze) {
@@ -239,11 +251,7 @@ export default function Report({
         </small>
         <div className="wide actions">
           <button className="btn primary" disabled={busy}>
-            {busy
-              ? "Processing…"
-              : user
-                ? "Submit report"
-                : "Sign in to submit"}
+            {busy ? "Processing…" : "Submit report"}
           </button>
           <button type="button" className="btn" onClick={save}>
             Save draft

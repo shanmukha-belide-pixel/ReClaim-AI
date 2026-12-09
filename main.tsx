@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import Account from "./Account";
-import { api, auth } from "./client";
+import { api, auth, getLocalItems } from "./client";
 import Report from "./Report";
 import "./style.css";
 const route = () => location.hash.slice(1) || "home";
@@ -105,8 +105,11 @@ function Browse() {
     [q, Q] = useState(""),
     [type, T] = useState("");
   useEffect(() => {
-    if (!auth)
-      return M("Public listings are unavailable until Firebase is connected.");
+    if (!auth) {
+      set(getLocalItems());
+      M("");
+      return;
+    }
     api({ action: "browse" })
       .then((r) => {
         set(r);
@@ -138,7 +141,11 @@ function Browse() {
           <option value="found">Found</option>
         </select>
       </div>
-      {!filtered.length && <p role="status">{msg || "No matching reports."}</p>}
+      {!filtered.length && (
+        <p role="status">
+          {msg || "No reports yet. Submit a lost or found report to see it here."}
+        </p>
+      )}
       <div className="steps">
         {filtered.map((r) => (
           <article key={r.id}>
@@ -186,14 +193,7 @@ function App() {
     };
     window.onhashchange = change;
     change();
-    if (auth)
-      return onAuthStateChanged(auth, (u) => {
-        U(u);
-        if (u && ["login", "signup"].includes(route())) {
-          go(sessionStorage.next || "dashboard");
-          sessionStorage.removeItem("next");
-        }
-      });
+    if (auth) return onAuthStateChanged(auth, (u) => U(u));
   }, []);
   useEffect(() => {
     document.documentElement.classList.toggle("light", light);
@@ -231,9 +231,8 @@ function App() {
             >
               {light ? <Moon /> : <Sun />}
             </button>
-            {!user && <a href="#login">Log in</a>}
-            <a className="btn primary" href={user ? "#dashboard" : "#signup"}>
-              {user ? "Dashboard" : "Get started"}
+            <a className="btn primary" href="#dashboard">
+              Dashboard
             </a>
             <button
               className="mobile"
@@ -253,7 +252,15 @@ function App() {
         ) : ["lost", "found"].includes(page) ? (
           <Report key={page} type={page} user={user} go={go} />
         ) : (
-          <Account page={page} go={go} user={user} />
+          <Account
+            page={
+              ["login", "signup"].includes(page) || (!user && page === "profile")
+                ? "dashboard"
+                : page
+            }
+            go={go}
+            user={user}
+          />
         )}
       </main>
     </>
