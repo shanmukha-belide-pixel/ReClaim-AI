@@ -45,7 +45,7 @@ export async function enablePush() {
   if (!(await isSupported()))
     throw new Error("Web push is unavailable in this browser.");
   const registration = await navigator.serviceWorker.register(
-    "/firebase-messaging-sw.js",
+    `${import.meta.env.BASE_URL}firebase-messaging-sw.js`,
   );
   await navigator.serviceWorker.ready;
   const token = await getToken(getMessaging(app), {

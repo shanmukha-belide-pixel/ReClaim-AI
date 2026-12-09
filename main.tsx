@@ -70,7 +70,7 @@ function Home() {
         </div>
         <img
           className="art"
-          src="/hero.webp"
+          src={`${import.meta.env.BASE_URL}hero.webp`}
           alt="Purple backpack surrounded by keys, earbuds and a location pin"
         />
       </section>

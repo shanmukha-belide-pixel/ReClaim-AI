@@ -8,5 +8,9 @@ self.addEventListener("push", (event) => {
 });
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow("/#notifications"));
+  event.waitUntil(
+    self.clients.openWindow(
+      new URL("./#notifications", self.registration.scope).href,
+    ),
+  );
 });
